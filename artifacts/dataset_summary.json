@@ -1,0 +1,33 @@
+{
+  "total_samples": 13910,
+  "n_features": 128,
+  "missing_values": 0,
+  "batch_counts": {
+    "1": 445,
+    "2": 1244,
+    "3": 1586,
+    "4": 161,
+    "5": 197,
+    "6": 2300,
+    "7": 3613,
+    "8": 294,
+    "9": 470,
+    "10": 3600
+  },
+  "class_counts_total": [
+    2565,
+    2926,
+    1641,
+    1936,
+    3009,
+    1833
+  ],
+  "class_names": [
+    "Ethanol",
+    "Ethylene",
+    "Ammonia",
+    "Acetaldehyde",
+    "Acetone",
+    "Toluene"
+  ]
+}
