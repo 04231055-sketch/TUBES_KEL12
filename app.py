@@ -276,7 +276,7 @@ elif page == "3. GA Optimization":
         c4.metric("Std Fitness", f"{ga_res['std']:.4f}")
 
         st.markdown(
-            """
+            r"""
             **Desain Kromosom & Fungsi Fitness:**
             - **Representasi Kromosom:** Vektor biner sepanjang 128 bit (`1` = fitur sensor digunakan, `0` = dieliminasi).
             - **Fungsi Fitness:** $\text{Fitness} = \overline{\text{Acc}}_{\text{val (Batch 2\&3)}} - \alpha \cdot \frac{N_{\text{fitur}}}{128}$,
