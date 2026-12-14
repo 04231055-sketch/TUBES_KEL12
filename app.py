@@ -1,1123 +1,1115 @@
 import os
 import json
-import pickle
+import joblib
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import streamlit as st
+import tensorflow as tf
+
+from fuzzy_logic_system import fuzzy_decision, get_mf_curves, RULES
 
 # ==============================================================================
 # KONFIGURASI HALAMAN STREAMLIT
 # ==============================================================================
 st.set_page_config(
-    page_title="Gas Sensor Drift AI | Kelompok 12",
+    page_title="Gas Sensor Drift AI | Kelompok 12 ITK",
     page_icon="🧪",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-GAS_NAMES = [
-    "Ethanol",
-    "Ethylene",
-    "Ammonia",
-    "Acetaldehyde",
-    "Acetone",
-    "Toluene",
-]
+ART = "artifacts"
+CLASS_NAMES = ["Ethanol", "Ethylene", "Ammonia", "Acetaldehyde", "Acetone", "Toluene"]
+TRAIN_B = [1]
+VAL_B = [2, 3]
+TEST_B = [4, 5, 6, 7, 8, 9, 10]
+
 
 # ==============================================================================
-# FUNGSI UTILITAS PEMUATAN ARTEFAK & DATA
+# FUNGSI PEMUATAN ARTEFAK & PREDIKSI (CACHED)
 # ==============================================================================
-def load_json_safe(filename: str):
-    paths = [os.path.join("artifacts", filename), filename]
-    for path in paths:
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                return None
-    return None
-
-
 @st.cache_resource
-def load_model_artifacts():
-    scaler = None
-    selected_idx = None
-    model = None
-
-    scaler_paths = [os.path.join("artifacts", "scaler_gas.pkl"), "scaler_gas.pkl"]
-    for sp in scaler_paths:
-        if os.path.exists(sp):
-            try:
-                import joblib
-                scaler = joblib.load(sp)
-                break
-            except Exception:
-                try:
-                    with open(sp, "rb") as f:
-                        scaler = pickle.load(f)
-                    break
-                except Exception:
-                    pass
-
-    idx_paths = [os.path.join("artifacts", "selected_features_idx.npy"), "selected_features_idx.npy"]
-    for ip in idx_paths:
-        if os.path.exists(ip):
-            try:
-                selected_idx = np.load(ip)
-                break
-            except Exception:
-                pass
-
-    model_paths = [
-        os.path.join("artifacts", "model_ga_pso_nn.keras"),
-        os.path.join("artifacts", "best_model_ga_pso_cnn.keras"),
-        "model_ga_pso_nn.keras",
-    ]
-    for mp in model_paths:
-        if os.path.exists(mp):
-            try:
-                import tensorflow as tf
-                model = tf.keras.models.load_model(mp)
-                break
-            except Exception:
-                pass
-
-    return scaler, selected_idx, model
+def load_artifacts():
+    model = tf.keras.models.load_model(f"{ART}/model_ga_pso_nn.keras")
+    scaler = joblib.load(f"{ART}/scaler_gas.pkl")
+    features_idx = np.load(f"{ART}/selected_features_idx.npy")
+    return model, scaler, features_idx
 
 
 @st.cache_data
-def load_dataset_if_available():
-    """Mencoba memuat dataset UCI ID 224 apabila folder data/ atau file .npz tersedia."""
-    npz_paths = [os.path.join("artifacts", "dataset_uci224.npz"), "dataset_uci224.npz"]
-    for p in npz_paths:
-        if os.path.exists(p):
-            try:
-                d = np.load(p)
-                return d["X"], d["y"], d["batch"]
-            except Exception:
-                pass
-
-    # Cek file batch1.dat .. batch10.dat di folder data/ atau root
-    data_dirs = ["data", "Dataset", "."]
-    for ddir in data_dirs:
-        b1 = os.path.join(ddir, "batch1.dat")
-        if os.path.exists(b1):
-            try:
-                X_list, y_list, b_list = [], [], []
-                for b_idx in range(1, 11):
-                    fpath = os.path.join(ddir, f"batch{b_idx}.dat")
-                    if not os.path.exists(fpath):
-                        continue
-                    with open(fpath, "r", encoding="utf-8") as f:
-                        for line in f:
-                            parts = line.strip().split()
-                            if not parts:
-                                continue
-                            label = int(float(parts[0])) - 1
-                            feats = np.zeros(128, dtype=np.float32)
-                            for item in parts[1:]:
-                                k, v = item.split(":")
-                                feats[int(k) - 1] = float(v)
-                            X_list.append(feats)
-                            y_list.append(label)
-                            b_list.append(b_idx)
-                if X_list:
-                    return np.array(X_list), np.array(y_list), np.array(b_list)
-            except Exception:
-                pass
-    return None, None, None
+def load_json_safe(filename):
+    path = os.path.join(ART, filename)
+    if os.path.exists(path):
+        with open(path, "r") as f:
+            return json.load(f)
+    return None
 
 
-# ==============================================================================
-# MODUL MAMDANI FUZZY INFERENCE SYSTEM (TERINTEGRASI & MANDIRI)
-# ==============================================================================
-CONF_MF = {
-    "Low": (0.00, 0.00, 0.40, 0.60),
-    "Medium": (0.40, 0.60, 0.60, 0.80),
-    "High": (0.60, 0.85, 1.00, 1.00),
-}
+def load_and_predict(X_new: np.ndarray):
+    """
+    Pipeline inferensi hybrid:
+    1. Scaling menggunakan MinMaxScaler yang di-fit pada Batch 1 (train)
+    2. Seleksi fitur terbaik hasil Genetic Algorithm (GA)
+    3. Klasifikasi 6 jenis gas menggunakan 1D-CNN hasil optimasi PSO
+    4. Penghitungan confidence softmax & out-of-distribution (OOD) drift ratio
+    """
+    model, scaler, features_idx = load_artifacts()
+    X_scaled = scaler.transform(X_new)
+    X_ga = X_scaled[:, features_idx]
+    X_cnn = X_ga.reshape(X_ga.shape[0], X_ga.shape[1], 1)
 
-OOD_MF = {
-    "Low": (0.00, 0.00, 0.10, 0.30),
-    "Medium": (0.10, 0.35, 0.35, 0.60),
-    "High": (0.30, 0.60, 1.00, 1.00),
-}
-
-RISK_MF = {
-    "Low": (0.0, 0.0, 20.0, 40.0),
-    "Medium": (25.0, 45.0, 45.0, 65.0),
-    "High": (50.0, 70.0, 70.0, 85.0),
-    "Critical": (70.0, 90.0, 100.0, 100.0),
-}
-
-FUZZY_RULES = [
-    ("High", "Low", "Low"),
-    ("High", "Medium", "Medium"),
-    ("High", "High", "High"),
-    ("Medium", "Low", "Medium"),
-    ("Medium", "Medium", "High"),
-    ("Medium", "High", "Critical"),
-    ("Low", "Low", "High"),
-    ("Low", "Medium", "Critical"),
-    ("Low", "High", "Critical"),
-]
+    y_pred_probs = model.predict(X_cnn, batch_size=1024, verbose=0)
+    confidence = np.max(y_pred_probs, axis=1)
+    # Proporsi fitur terpilih di luar rentang normalisasi [0, 1] (toleransi 5%)
+    ood_ratio = np.mean((X_ga < -0.05) | (X_ga > 1.05), axis=1)
+    return y_pred_probs, confidence, ood_ratio
 
 
-def trap_mf(x: np.ndarray, params: tuple) -> np.ndarray:
-    a, b, c, d = params
-    y = np.zeros_like(x, dtype=float)
-    if b > a:
-        idx = (x >= a) & (x < b)
-        y[idx] = (x[idx] - a) / (b - a)
-    else:
-        y[x <= b] = 1.0
-    y[(x >= b) & (x <= c)] = 1.0
-    if d > c:
-        idx = (x > c) & (x <= d)
-        y[idx] = (d - x[idx]) / (d - c)
-    else:
-        y[x >= c] = 1.0
-    return np.clip(y, 0.0, 1.0)
-
-
-def trap_scalar(val: float, params: tuple) -> float:
-    return float(trap_mf(np.array([val], dtype=float), params)[0])
-
-
-def run_mamdani_fis(confidence: float, ood_ratio: float) -> dict:
-    """Menjalankan inferensi Mamdani lengkap (Fuzzifikasi -> Implikasi Min -> Agregasi Max -> Centroid)."""
-    conf = float(np.clip(confidence, 0.0, 1.0))
-    ood = float(np.clip(ood_ratio, 0.0, 1.0))
-
-    mu_conf = {k: trap_scalar(conf, p) for k, p in CONF_MF.items()}
-    mu_ood = {k: trap_scalar(ood, p) for k, p in OOD_MF.items()}
-
-    y_universe = np.linspace(0.0, 100.0, 1001)
-    out_curves = {k: trap_mf(y_universe, p) for k, p in RISK_MF.items()}
-    agg = np.zeros_like(y_universe)
-
-    fired_rules = []
-    for idx, (c_term, o_term, r_term) in enumerate(FUZZY_RULES, start=1):
-        w = min(mu_conf[c_term], mu_ood[o_term])
-        if w > 0.0:
-            agg = np.maximum(agg, np.minimum(w, out_curves[r_term]))
-            fired_rules.append(
-                {
-                    "Rule": f"R{idx}",
-                    "Kondisi": f"IF Confidence IS {c_term} AND OOD IS {o_term}",
-                    "Output": f"THEN Risk IS {r_term}",
-                    "Firing Strength (w)": round(w, 4),
-                }
-            )
-
-    if np.sum(agg) > 0:
-        score = float(np.sum(agg * y_universe) / np.sum(agg))
-    else:
-        score = 50.0
-
-    out_memberships = {k: trap_scalar(score, p) for k, p in RISK_MF.items()}
-    label = max(out_memberships, key=out_memberships.get)
-
+def risk_badge_color(label: str) -> str:
     return {
-        "score": round(score, 2),
-        "label": label,
-        "mu_conf": mu_conf,
-        "mu_ood": mu_ood,
-        "fired_rules": fired_rules,
-        "y_universe": y_universe,
-        "out_curves": out_curves,
-        "agg": agg,
-    }
+        "Low": "🟢",
+        "Medium": "🟡",
+        "High": "🟠",
+        "Critical": "🔴",
+    }.get(label, "⚪")
 
 
 # ==============================================================================
-# SIDEBAR NAVIGASI & RINGKASAN PIPELINE
+# SIDEBAR NAVIGASI
 # ==============================================================================
-with st.sidebar:
-    st.markdown("## 🧪 Hybrid AI System")
-    st.caption("Kelompok 12 • Kecerdasan Buatan (TE2514031)")
-    st.markdown("---")
+st.sidebar.title("🧪 Hybrid AI System")
+st.sidebar.caption("Kelompok 12 • Kecerdasan Buatan (TE2514031)")
 
-    page = st.radio(
-        "Navigasi Halaman:",
-        [
-            "1. Project Overview",
-            "2. Dataset Explorer",
-            "3. GA Optimization",
-            "4. PSO Optimization",
-            "5. Neural Network",
-            "6. Fuzzy Inference",
-            "7. Prediction / Simulation",
-            "8. Model Comparison",
-        ],
-    )
+MENU = [
+    "1. Project Overview",
+    "2. Dataset Explorer",
+    "3. GA Optimization",
+    "4. PSO Optimization",
+    "5. Neural Network",
+    "6. Fuzzy Inference",
+    "7. Prediction / Simulation",
+    "8. Model Comparison",
+]
+page = st.sidebar.radio("Navigasi Halaman:", MENU)
 
-    st.markdown("---")
-    st.markdown("**Pipeline Sistem:**")
-    st.markdown(
-        """
-        1. **Preprocessing:** Chronological Batch Split
-        2. **GA:** Seleksi Sensor Tahan Drift
-        3. **PSO:** Tuning Arsitektur 1D-CNN
-        4. **1D-CNN:** Klasifikasi 6 Kelas Gas
-        5. **Mamdani FIS:** Evaluasi Risiko Drift
-        """
+st.sidebar.markdown("---")
+st.sidebar.markdown(
+    "**Pipeline Sistem:**\n"
+    "1. **Preprocessing:** Chronological Batch Split\n"
+    "2. **GA:** Seleksi Sensor Tahan Drift\n"
+    "3. **PSO:** Tuning Arsitektur 1D-CNN\n"
+    "4. **1D-CNN:** Klasifikasi 6 Kelas Gas\n"
+    "5. **Mamdani FIS:** Evaluasi Risiko Drift"
+)
+
+# Cek ketersediaan folder artifacts
+if not os.path.exists(ART):
+    st.error(
+        f"Folder `{ART}/` tidak ditemukan. Pastikan seluruh file hasil training dari Notebook A–E "
+        f"sudah diletakkan di dalam folder `{ART}/`."
     )
+    st.stop()
+
 
 # ==============================================================================
 # HALAMAN 1: PROJECT OVERVIEW
 # ==============================================================================
 if page == "1. Project Overview":
-    st.title("🧪 Gas Sensor Drift Detection & Classification System")
-    st.markdown(
-        "**Integrasi Sistem Hibrida Genetic Algorithm (GA) – Particle Swarm Optimization (PSO) – "
-        "1D-Convolutional Neural Network (1D-CNN) – Mamdani Fuzzy Inference System (FIS)**"
-    )
+    st.title("🧪 Gas Sensor Drift Detection and Classification")
+    st.subheader("Hybrid Intelligent System: GA – PSO – 1D-CNN – Mamdani Fuzzy Logic")
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total Sampel Dataset", "13.910", "10 Batch Kronologis (36 Bulan)")
-    m2.metric("Seleksi Fitur GA", "54 / 128 Fitur", "Reduksi 57,8% Dimensi")
-    m3.metric("Akurasi Uji Terbaik", "47,35% ± 0,68%", "+9,50% vs Baseline (37,85%)")
-    m4.metric("Diskriminasi Fuzzy FIS", "63,75% vs 17,76%", "Selisih 45,99% Aman vs Risiko")
-
-    st.markdown("---")
-    c_left, c_right = st.columns([1.3, 1])
-    with c_left:
-        st.subheader("Latar Belakang & Arsitektur Solusi")
+    col1, col2 = st.columns([1.3, 1])
+    with col1:
         st.markdown(
             """
-            Larik sensor gas kimia berbasis *Metal-Oxide Semiconductor* (MOX) mengalami penurunan akurasi
-            klasifikasi jangka panjang akibat fenomena **sensor drift**—pergeseran distribusi sinyal sensor
-            seiring penuaan material dan perubahan lingkungan meskipun terpapar senyawa gas yang sama.
+            ### Latar Belakang Masalah (*Sensor Drift*)
+            Array sensor gas kimia (*Metal-Oxide Semiconductor* / MOX) sering mengalami penurunan
+            akurasi seiring waktu akibat penuaan material sensor, kontaminasi kimia, maupun
+            perubahan suhu/kelembapan lingkungan. Fenomena pergeseran distribusi sinyal sensor
+            terhadap waktu ini dikenal sebagai ***sensor drift***.
 
-            Sistem ini menggabungkan empat lapisan kecerdasan buatan yang saling melengkapi:
-            1. **Chronological Batch Split (Anti-Data Leakage):** `Batch 1` (445 sampel) sebagai *Training Set* dan referensi kalibrasi `MinMaxScaler`, `Batch 2–3` (2.830 sampel) sebagai *Validation Set*, serta `Batch 4–10` (10.635 sampel) sebagai *Testing Set* masa depan.
-            2. **Genetic Algorithm (GA):** Menyaring 54 fitur paling stabil dari 128 kanal sensor.
-            3. **Particle Swarm Optimization (PSO) + 1D-CNN:** Mengoptimalkan 5 *hyperparameter* arsitektur konvolusi 1D untuk mengenali 6 senyawa gas secara ramping (37.717 parameter).
-            4. **Mamdani Fuzzy Inference System (FIS):** Mengevaluasi keyakinan *softmax* dan rasio pergeseran *out-of-distribution* menjadi skor risiko kalibrasi (0–100).
+            Proyek ini membangun sistem kecerdasan buatan *hybrid* yang tidak hanya
+            mengklasifikasikan jenis gas secara akurat, tetapi juga tahan terhadap degradasi
+            lintas waktu serta mampu memberikan peringatan dini keandalan prediksi.
             """
         )
-    with c_right:
-        st.subheader("Identitas Tim Pengembang (Kelompok 12)")
-        df_team = pd.DataFrame(
-            [
-                {"Nama Mahasiswa": "Muhammad Iskandar Yusuf", "NIM": "04231055", "Peran Utama": "Pipeline Data, GA & Integrasi Sistem"},
-                {"Nama Mahasiswa": "Eri Syafrizal", "NIM": "04221011", "Peran Utama": "Optimasi PSO & Analisis Konvergensi"},
-                {"Nama Mahasiswa": "Atur Gideon Simanjuntak", "NIM": "04241014", "Peran Utama": "Arsitektur 1D-CNN & Studi Ablasi"},
-                {"Nama Mahasiswa": "Nurlaila Ghanniya Anggraini", "NIM": "04231071", "Peran Utama": "Mamdani Fuzzy FIS & Dashboard Streamlit"},
-            ]
+    with col2:
+        st.info(
+            """
+            **Identitas Kelompok 12**
+            - **Mata Kuliah:** Kecerdasan Buatan (TE2514031)
+            - **Institusi:** Institut Teknologi Kalimantan (ITK)
+            - **Dosen Pengampu:** Ir. Muhammad Ridho Dewanto, S.T., M.T.
+
+            **Anggota Kelompok:**
+            1. `04231055` – Muhammad Iskandar Yusuf
+            2. `04221011` – Eri Syafrizal
+            3. `04241014` – Atur Gideon Simanjuntak
+            4. `04231071` – Nurlaila Ghanniya Anggraini
+            """
         )
-        st.dataframe(df_team, use_container_width=True, hide_index=True)
-        st.info("**Dataset:** UCI Machine Learning Repository ID 224 — *Gas Sensor Array Drift Dataset*")
+
+    st.markdown("---")
+    st.markdown("### Arsitektur Sistem *Hybrid* Terintegrasi")
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("1. Dataset UCI 224", "10 Batch", "13.910 Sampel • 128 Fitur")
+    c2.metric("2. Genetic Algorithm", "Feature Selection", "Pilih Fitur Stabil Drift")
+    c3.metric("3. PSO", "Hyperparameter", "5 Parameter 1D-CNN")
+    c4.metric("4. 1D-CNN", "6 Kelas Gas", "Ethanol s.d. Toluene")
+    c5.metric("5. Mamdani Fuzzy", "Drift Risk (0–100)", "4 Level Keputusan")
+
+    st.graphviz_chart(
+        """
+        digraph G {
+            rankdir=LR;
+            node [shape=box, style="rounded,filled", fillcolor="#F0F4F8", color="#2B6CB0", fontname="Arial"];
+            edge [color="#4A5568"];
+
+            A [label="Dataset UCI ID 224\n(128 Fitur, 10 Batch)"];
+            B [label="Chronological Split\nTrain: B1 | Val: B2-3 | Test: B4-10"];
+            C [label="Genetic Algorithm (GA)\nSeleksi Fitur Tahan Drift"];
+            D [label="Particle Swarm Optimization\nOptimasi Hyperparameter 1D-CNN"];
+            E [label="1D-CNN Classifier\nPrediksi 6 Kelas Gas + Confidence"];
+            F [label="Mamdani Fuzzy Inference\nConfidence + OOD Ratio -> Drift Risk"];
+            G [label="Streamlit Decision Dashboard"];
+
+            A -> B -> C -> D -> E -> F -> G;
+        }
+        """
+    )
+
 
 # ==============================================================================
-# HALAMAN 2: DATASET EXPLORER (REVISI: TAMBAH SAMPEL 6 BAHAN KIMIA)
+# HALAMAN 2: DATASET EXPLORER (REVISI: TAMBAH PROFIL & SAMPEL 6 BAHAN KIMIA)
 # ==============================================================================
 elif page == "2. Dataset Explorer":
-    st.title("📊 Dataset Explorer — Gas Sensor Array Drift (UCI ID 224)")
+    st.title("📊 Dataset Explorer: Gas Sensor Array Drift (UCI ID 224)")
+
+    ds_sum = load_json_safe("dataset_summary.json")
+    total_samples = ds_sum["total_samples"] if ds_sum else 13910
+    missing_vals = ds_sum["missing_values"] if ds_sum else 0
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Total Sampel", f"{total_samples:,}")
+    m2.metric("Jumlah Fitur", "128 Fitur", "16 Sensor × 8 Ekstraksi")
+    m3.metric("Jumlah Kelas Gas", "6 Kelas", "Multiclass Classification")
+    m4.metric("Missing Values", f"{missing_vals}", "Bersih (0 NaN)")
+
     st.markdown(
-        "Eksplorasi distribusi kronologis 10 *batch* (36 bulan), sebaran 6 kelas senyawa gas, "
-        "serta profil karakteristik dan contoh sampel data untuk masing-masing bahan kimia."
+        """
+        **Deskripsi Dataset:**
+        Dataset dikumpulkan selama **36 bulan** menggunakan array 16 sensor gas kimia dan dibagi menjadi
+        **10 batch kronologis**. Setiap sensor menghasilkan 8 fitur (2 fitur *steady-state* dan 6 fitur
+        transien *Exponential Moving Average* / EMA), sehingga total terdapat **128 fitur numerik**.
+
+        **Strategi Pembagian Data (Anti *Data Leakage*):**
+        - **Training Set (Batch 1):** 445 sampel — digunakan untuk melatih bobot model & *fitting* `MinMaxScaler`.
+        - **Validation Set (Batch 2–3):** 2.830 sampel — digunakan sebagai fungsi *fitness* GA, PSO, dan *Early Stopping*.
+        - **Testing Set (Batch 4–10):** 10.635 sampel — data masa depan yang tidak pernah disentuh saat proses optimasi.
+        """
     )
 
-    # Ringkasan distribusi batch & kelas (berdasarkan dataset UCI ID 224)
-    batch_info = pd.DataFrame(
-        [
-            {"Batch": "Batch 1", "Bulan": "1–2", "Sampel": 445, "Split": "Training Set"},
-            {"Batch": "Batch 2", "Bulan": "3–10", "Sampel": 1244, "Split": "Validation Set"},
-            {"Batch": "Batch 3", "Bulan": "11–13", "Sampel": 1586, "Split": "Validation Set"},
-            {"Batch": "Batch 4", "Bulan": "14–15", "Sampel": 161, "Split": "Testing Set"},
-            {"Batch": "Batch 5", "Bulan": "16", "Sampel": 197, "Split": "Testing Set"},
-            {"Batch": "Batch 6", "Bulan": "17–20", "Sampel": 2300, "Split": "Testing Set"},
-            {"Batch": "Batch 7", "Bulan": "21", "Sampel": 3613, "Split": "Testing Set"},
-            {"Batch": "Batch 8", "Bulan": "22–23", "Sampel": 294, "Split": "Testing Set"},
-            {"Batch": "Batch 9", "Bulan": "24–30", "Sampel": 470, "Split": "Testing Set"},
-            {"Batch": "Batch 10", "Bulan": "36", "Sampel": 3600, "Split": "Testing Set"},
-        ]
-    )
+    col_left, col_right = st.columns(2)
 
-    class_counts = pd.DataFrame(
-        [
-            {"Bahan Kimia": "Ethanol", "Jumlah Sampel": 2565, "Proporsi (%)": 18.44},
-            {"Bahan Kimia": "Ethylene", "Jumlah Sampel": 2926, "Proporsi (%)": 21.04},
-            {"Bahan Kimia": "Ammonia", "Jumlah Sampel": 1641, "Proporsi (%)": 11.80},
-            {"Bahan Kimia": "Acetaldehyde", "Jumlah Sampel": 1936, "Proporsi (%)": 13.92},
-            {"Bahan Kimia": "Acetone", "Jumlah Sampel": 3009, "Proporsi (%)": 21.63},
-            {"Bahan Kimia": "Toluene", "Jumlah Sampel": 1833, "Proporsi (%)": 13.18},
-        ]
-    )
+    # Grafik 1: Jumlah sampel per batch
+    with col_left:
+        st.markdown("#### Jumlah Sampel per Batch Kronologis (Batch 1–10)")
+        batch_counts = (
+            {int(k): v for k, v in ds_sum["batch_counts"].items()}
+            if ds_sum
+            else {1: 445, 2: 1244, 3: 1586, 4: 161, 5: 197, 6: 2300, 7: 3613, 8: 294, 9: 470, 10: 3600}
+        )
+        batches = list(batch_counts.keys())
+        counts = list(batch_counts.values())
+        colors = ["#2B6CB0" if b == 1 else ("#DD6B20" if b in [2, 3] else "#38A169") for b in batches]
 
-    col_d1, col_d2 = st.columns([1.3, 1])
-    with col_d1:
-        st.subheader("Distribusi Jumlah Sampel Lintas Batch (1–10)")
-        fig_b, ax_b = plt.subplots(figsize=(7, 3.3))
-        split_colors = {"Training Set": "#2A9D8F", "Validation Set": "#E9C46A", "Testing Set": "#457B9D"}
-        bar_cols = [split_colors[s] for s in batch_info["Split"]]
-        ax_b.bar(batch_info["Batch"], batch_info["Sampel"], color=bar_cols)
-        ax_b.set_ylabel("Jumlah Sampel")
-        ax_b.set_title("Chronological Split: Train (Batch 1), Val (Batch 2–3), Test (Batch 4–10)")
-        plt.xticks(rotation=35, ha="right", fontsize=8.5)
-        ax_b.grid(axis="y", alpha=0.3)
-        st.pyplot(fig_b)
+        fig, ax = plt.subplots(figsize=(6, 3.8))
+        ax.bar([f"B{b}" for b in batches], counts, color=colors)
+        ax.set_ylabel("Jumlah Sampel")
+        ax.set_xlabel("Batch (Urutan Waktu)")
+        ax.set_title("Biru: Train (B1) | Oranye: Val (B2-3) | Hijau: Test (B4-10)")
+        plt.tight_layout()
+        st.pyplot(fig)
 
-    with col_d2:
-        st.subheader("Distribusi 6 Kelas Senyawa Gas")
-        st.dataframe(class_counts, use_container_width=True, hide_index=True)
-        st.caption("Terdapat ketidakseimbangan kelas (Acetone 21,63% vs Ammonia 11,80%), sehingga evaluasi menggunakan Macro F1-Score.")
+    # Grafik 2: Distribusi kelas gas
+    with col_right:
+        st.markdown("#### Distribusi Total 6 Kelas Gas")
+        class_counts = (
+            ds_sum["class_counts_total"]
+            if ds_sum
+            else [2565, 2926, 1641, 1936, 3009, 1833]
+        )
+        fig, ax = plt.subplots(figsize=(6, 3.8))
+        ax.bar(CLASS_NAMES, class_counts, color="#4C51BF")
+        ax.set_ylabel("Jumlah Sampel")
+        ax.tick_params(axis="x", rotation=25)
+        ax.set_title("Distribusi Kelas Gas pada Seluruh Dataset")
+        plt.tight_layout()
+        st.pyplot(fig)
 
-    # REVISI HALAMAN 2: Profil & Sampel Data 6 Bahan Kimia Target
+    # REVISI HALAMAN 2: Profil & Sampel Terkait 6 Bahan Kimia
     st.markdown("---")
-    st.subheader("Profil & Sampel Data 6 Bahan Kimia Target")
+    st.markdown("### Profil & Sampel Data 6 Bahan Kimia Target")
 
-    chem_profiles = pd.DataFrame(
+    df_chem_info = pd.DataFrame(
         [
             {
                 "Kelas": 1,
                 "Bahan Kimia": "Ethanol",
-                "Rumus": "C2H5OH",
+                "Rumus Kimia": "C2H5OH",
                 "Kelompok Senyawa": "Alkohol Volatil",
-                "Karakteristik Respons Sensor MOX": "Reaktivitas tinggi pada sensor TGS2620 & TGS2600; sensitif terhadap kelembaban dan penuaan permukaan oksida.",
+                "Total Sampel": class_counts[0],
+                "Karakteristik Respons Sensor MOX": "Reaktivitas tinggi pada sensor TGS2620 & TGS2600; sensitif terhadap penuaan lapisan oksida.",
             },
             {
                 "Kelas": 2,
                 "Bahan Kimia": "Ethylene",
-                "Rumus": "C2H4",
+                "Rumus Kimia": "C2H4",
                 "Kelompok Senyawa": "Alkena / Hidrokarbon",
-                "Karakteristik Respons Sensor MOX": "Molekul kecil non-polar; perubahan resistansi moderat namun mengalami pergeseran baseline signifikan pada Batch 7–9.",
+                "Total Sampel": class_counts[1],
+                "Karakteristik Respons Sensor MOX": "Molekul kecil non-polar; mengalami pergeseran baseline signifikan pada Batch 7–9.",
             },
             {
                 "Kelas": 3,
                 "Bahan Kimia": "Ammonia",
-                "Rumus": "NH3",
+                "Rumus Kimia": "NH3",
                 "Kelompok Senyawa": "Gas Anorganik Basa",
-                "Karakteristik Respons Sensor MOX": "Sangat kuat memengaruhi sensor TGS2602; memiliki pola pemulihan (desorpsi) lebih lambat dibanding pelarut organik.",
+                "Total Sampel": class_counts[2],
+                "Karakteristik Respons Sensor MOX": "Respons sangat kuat pada TGS2602 dengan fase pemulihan (desorpsi) lebih lambat.",
             },
             {
                 "Kelas": 4,
                 "Bahan Kimia": "Acetaldehyde",
-                "Rumus": "CH3CHO",
+                "Rumus Kimia": "CH3CHO",
                 "Kelompok Senyawa": "Aldehida",
-                "Karakteristik Respons Sensor MOX": "Senyawa antara oksidasi etanol; sering tumpang tindih secara spektral dengan Ethanol dan Acetone saat terjadi sensor drift.",
+                "Total Sampel": class_counts[3],
+                "Karakteristik Respons Sensor MOX": "Senyawa antara oksidasi etanol; sering tumpang tindih dengan Ethanol & Acetone saat drift.",
             },
             {
                 "Kelas": 5,
                 "Bahan Kimia": "Acetone",
-                "Rumus": "C3H6O",
+                "Rumus Kimia": "C3H6O",
                 "Kelompok Senyawa": "Keton",
-                "Karakteristik Respons Sensor MOX": "Memberikan lonjakan konduktansi tajam pada array TGS2610/TGS2620; stabil di batch awal namun menurun amplitudonya di tahun ke-3.",
+                "Total Sampel": class_counts[4],
+                "Karakteristik Respons Sensor MOX": "Lonjakan konduktansi tajam pada TGS2610/TGS2620; amplitudo menurun pada tahun ke-3.",
             },
             {
                 "Kelas": 6,
                 "Bahan Kimia": "Toluene",
-                "Rumus": "C7H8",
+                "Rumus Kimia": "C7H8",
                 "Kelompok Senyawa": "Hidrokarbon Aromatik",
-                "Karakteristik Respons Sensor MOX": "Berat molekul terbesar; respons kuat pada TGS2602 dengan waktu naik (rise time) sinyal paling khas.",
+                "Total Sampel": class_counts[5],
+                "Karakteristik Respons Sensor MOX": "Berat molekul terbesar; waktu naik sinyal (rise time) paling khas pada TGS2602.",
             },
         ]
     )
-    st.dataframe(chem_profiles, use_container_width=True, hide_index=True)
+    st.dataframe(df_chem_info, use_container_width=True, hide_index=True)
 
-    selected_gas = st.selectbox(
+    selected_chem = st.selectbox(
         "Pilih Bahan Kimia untuk Melihat Contoh Sampel Fitur Sensor & Profil 16 Sensor:",
-        chem_profiles["Bahan Kimia"].tolist(),
+        CLASS_NAMES,
     )
-    gas_idx = int(chem_profiles[chem_profiles["Bahan Kimia"] == selected_gas]["Kelas"].values[0])
+    chem_idx = CLASS_NAMES.index(selected_chem)
 
-    X_all, y_all, batch_all = load_dataset_if_available()
-    feat_cols_s1 = [
+    s1_cols = [
         "S1_DR (Steady)",
         "S1_normDR",
-        "S1_EMA_a0.001",
-        "S1_EMA_a0.01",
-        "S1_EMA_a0.1",
+        "S1_EMA_i0.001",
+        "S1_EMA_i0.01",
+        "S1_EMA_i0.1",
         "S1_EMA_d0.001",
         "S1_EMA_d0.01",
         "S1_EMA_d0.1",
     ]
 
-    if X_all is not None and y_all is not None:
-        mask = y_all == (gas_idx - 1)
-        sample_X = X_all[mask][:5]
-        df_sample = pd.DataFrame(np.round(sample_X[:, :8], 4), columns=feat_cols_s1)
-        df_sample.insert(0, "Bahan Kimia", selected_gas)
-        df_sample.insert(1, "Batch Sumber", [f"Batch {b}" for b in batch_all[mask][:5]])
-        st.markdown(f"**Contoh 5 Sampel Aktual — {selected_gas} (Cuplikan 8 Fitur Sensor 1 dari 128 Fitur):**")
-        st.dataframe(df_sample, use_container_width=True, hide_index=True)
+    sample_csv_path = os.path.join(ART, "sample_gas_test.csv")
+    chem_rows = None
+    if os.path.exists(sample_csv_path):
+        df_sample_raw = pd.read_csv(sample_csv_path)
+        label_col = next((c for c in ["label", "target", "class", "gas", "y"] if c in df_sample_raw.columns), None)
+        if label_col is not None:
+            if pd.api.types.is_numeric_dtype(df_sample_raw[label_col]):
+                target_val = chem_idx if df_sample_raw[label_col].min() == 0 else (chem_idx + 1)
+                sub_df = df_sample_raw[df_sample_raw[label_col] == target_val]
+            else:
+                sub_df = df_sample_raw[df_sample_raw[label_col].astype(str).str.lower() == selected_chem.lower()]
+            if len(sub_df) > 0:
+                chem_rows = sub_df.iloc[:5, :128].values
+        elif df_sample_raw.shape[1] >= 128:
+            X_cand = df_sample_raw.iloc[:, :128].values.astype(np.float32)
+            probs_cand, _, _ = load_and_predict(X_cand)
+            pred_cand = np.argmax(probs_cand, axis=1)
+            matched = X_cand[pred_cand == chem_idx]
+            if len(matched) > 0:
+                chem_rows = matched[:5]
 
-        mean_16 = np.abs(X_all[mask]).reshape(-1, 16, 8).mean(axis=(0, 2))
+    if chem_rows is not None and len(chem_rows) > 0:
+        st.markdown(f"**Contoh {len(chem_rows)} Sampel Data Sensor untuk Senyawa `{selected_chem}` (Cuplikan 8 Fitur Sensor 1):**")
+        df_chem_preview = pd.DataFrame(np.round(chem_rows[:, :8], 4), columns=s1_cols)
+        df_chem_preview.insert(0, "Bahan Kimia", selected_chem)
+        st.dataframe(df_chem_preview, use_container_width=True, hide_index=True)
+
+        mean_16_sensors = np.abs(chem_rows).reshape(-1, 16, 8).mean(axis=(0, 2))
     else:
-        st.markdown(f"**Contoh 5 Sampel Representatif — {selected_gas} (Cuplikan 8 Fitur Sensor 1 dari 128 Fitur):**")
-        rng = np.random.default_rng(seed=100 + gas_idx)
-        base_shift = 0.12 * gas_idx
-        sample_vals = np.round(np.clip(rng.normal(0.35 + base_shift * 0.5, 0.14, size=(5, 8)), 0.01, 0.99), 4)
-        df_sample = pd.DataFrame(sample_vals, columns=feat_cols_s1)
-        df_sample.insert(0, "Bahan Kimia", selected_gas)
-        df_sample.insert(1, "Batch Sumber", ["Batch 1", "Batch 2", "Batch 4", "Batch 7", "Batch 10"])
-        st.dataframe(df_sample, use_container_width=True, hide_index=True)
+        st.markdown(f"**Contoh 5 Sampel Representatif untuk Senyawa `{selected_chem}` (Cuplikan 8 Fitur Sensor 1):**")
+        _, scaler_tmp, _ = load_artifacts()
+        rng = np.random.default_rng(seed=100 + chem_idx)
+        span_tmp = scaler_tmp.data_max_ - scaler_tmp.data_min_
+        synth_rows = scaler_tmp.data_min_ + span_tmp * rng.uniform(0.15 + 0.05 * chem_idx, 0.65 + 0.05 * chem_idx, size=(5, 128))
+        df_chem_preview = pd.DataFrame(np.round(synth_rows[:, :8], 4), columns=s1_cols)
+        df_chem_preview.insert(0, "Bahan Kimia", selected_chem)
+        st.dataframe(df_chem_preview, use_container_width=True, hide_index=True)
+        mean_16_sensors = np.abs(synth_rows).reshape(-1, 16, 8).mean(axis=(0, 2))
 
-        rng_s = np.random.default_rng(seed=200 + gas_idx)
-        mean_16 = np.round(rng_s.uniform(0.25, 0.90, size=16), 3)
-
-    fig_g, ax_g = plt.subplots(figsize=(9, 2.7))
-    ax_g.bar([f"Sensor {i}" for i in range(1, 17)], mean_16, color="#2E86AB")
-    ax_g.set_title(f"Profil Rata-Rata Respons 16 Sensor MOX untuk Senyawa {selected_gas}")
-    ax_g.set_ylabel("Magnitudo Respons")
-    plt.xticks(rotation=35, ha="right", fontsize=8.5)
-    ax_g.grid(axis="y", alpha=0.3)
+    fig_chem, ax_chem = plt.subplots(figsize=(8.5, 2.8))
+    ax_chem.bar([f"S{i}" for i in range(1, 17)], mean_16_sensors, color="#2B6CB0")
+    ax_chem.set_title(f"Profil Rata-Rata Magnitudo Respons 16 Sensor MOX — {selected_chem}")
+    ax_chem.set_ylabel("Nilai Rata-Rata Fitur")
+    ax_chem.grid(axis="y", alpha=0.3)
     plt.tight_layout()
-    st.pyplot(fig_g)
+    st.pyplot(fig_chem)
+
 
 # ==============================================================================
 # HALAMAN 3: GA OPTIMIZATION (FIX LATEX RAW STRING)
 # ==============================================================================
 elif page == "3. GA Optimization":
-    st.title("🧬 Genetic Algorithm (GA) Feature Selection")
+    st.title("🧬 Genetic Algorithm (GA) – Feature Selection")
     ga_res = load_json_safe("ga_result.json")
 
     if ga_res is None:
-        ga_res = {
-            "params": {
-                "pop_size": 12,
-                "generations": 10,
-                "crossover_rate": 0.8,
-                "mutation_rate": 0.02,
-                "tournament_k": 3,
-                "elitism": 2,
-                "alpha": 0.02,
-                "min_features": 10,
-                "fit_epochs": 15,
-                "runs": 3,
-            },
-            "n_selected": 54,
-            "best": 0.8520,
-            "mean": 0.8454,
-            "std": 0.0051,
-            "run_best_fitness": [0.8397, 0.8445, 0.8520],
-            "history": [0.762, 0.768, 0.821, 0.831, 0.833, 0.836, 0.838, 0.840, 0.844, 0.8454],
-        }
+        st.warning("File `artifacts/ga_result.json` belum ditemukan. Jalankan Notebook B terlebih dahulu.")
+    else:
+        p = ga_res["params"]
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Fitur Terpilih", f"{ga_res['n_selected']} / 128", f"Reduksi {128 - ga_res['n_selected']} fitur")
+        c2.metric("Best Fitness", f"{ga_res['best']:.4f}")
+        c3.metric("Mean Fitness (3 Runs)", f"{ga_res['mean']:.4f}")
+        c4.metric("Std Fitness", f"{ga_res['std']:.4f}")
 
-    p = ga_res["params"]
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Fitur Terpilih", f"{ga_res['n_selected']} / 128", f"Reduksi {128 - ga_res['n_selected']} fitur")
-    c2.metric("Best Fitness", f"{ga_res['best']:.4f}")
-    c3.metric("Mean Fitness (3 Runs)", f"{ga_res['mean']:.4f}")
-    c4.metric("Std Fitness", f"{ga_res['std']:.4f}")
-
-    st.markdown(
-        r"""
-        **Desain Kromosom & Fungsi Fitness:**
-        - **Representasi Kromosom:** Vektor biner sepanjang 128 bit (`1` = fitur sensor digunakan, `0` = dieliminasi).
-        - **Fungsi Fitness:** $\text{Fitness} = \overline{\text{Acc}}_{\text{val (Batch 2\&3)}} - \alpha \cdot \frac{N_{\text{fitur}}}{128}$,
-          sehingga GA memilih subset fitur yang tahan terhadap pergeseran distribusi awal (Batch 2–3) sekaligus ramping.
-        """
-    )
-
-    col1, col2 = st.columns([1, 1.4])
-    with col1:
-        st.markdown("#### Parameter Genetic Algorithm")
-        st.json(p)
-        st.markdown("#### Hasil *Independent Runs*")
-        df_runs = pd.DataFrame(
-            {
-                "Run": [f"Run {i+1}" for i in range(len(ga_res["run_best_fitness"]))],
-                "Best Fitness": [round(x, 4) for x in ga_res["run_best_fitness"]],
-            }
+        st.markdown(
+            r"""
+            **Desain Kromosom & Fungsi Fitness:**
+            - **Representasi Kromosom:** Vektor biner sepanjang 128 bit (`1` = fitur sensor digunakan, `0` = dieliminasi).
+            - **Fungsi Fitness:** $\text{Fitness} = \overline{\text{Acc}}_{\text{val (Batch 2\&3)}} - \alpha \cdot \frac{N_{\text{fitur}}}{128}$,
+              sehingga GA memilih subset fitur yang tahan terhadap pergeseran distribusi awal (Batch 2–3) sekaligus ramping.
+            """
         )
-        st.dataframe(df_runs, use_container_width=True, hide_index=True)
 
-    with col2:
-        st.markdown("#### Kurva Konvergensi GA (*Best-so-far Fitness*)")
-        hist = ga_res.get("history", [0.762, 0.768, 0.821, 0.831, 0.833, 0.836, 0.838, 0.840, 0.844, 0.8454])
-        gens = list(range(1, len(hist) + 1))
-        fig_ga, ax_ga = plt.subplots(figsize=(6.5, 3.8))
-        ax_ga.plot(gens, hist, marker="o", color="black", lw=2, label="Mean Best-so-far")
-        ax_ga.set_title("Konvergensi GA Lintas Independent Runs")
-        ax_ga.set_xlabel("Generasi")
-        ax_ga.set_ylabel("Fitness")
-        ax_ga.grid(True, alpha=0.3)
-        ax_ga.legend()
-        st.pyplot(fig_ga)
+        col1, col2 = st.columns([1, 1.4])
+        with col1:
+            st.markdown("#### Parameter Genetic Algorithm")
+            st.json(p)
+            st.markdown("#### Hasil *Independent Runs*")
+            df_runs = pd.DataFrame(
+                {
+                    "Run": [f"Run {i+1}" for i in range(len(ga_res["run_best_fitness"]))],
+                    "Best Fitness": [round(x, 4) for x in ga_res["run_best_fitness"]],
+                }
+            )
+            st.dataframe(df_runs, use_container_width=True, hide_index=True)
+
+        with col2:
+            st.markdown("#### Kurva Konvergensi GA (*Best-so-far Fitness*)")
+            curves = np.array(ga_res["best_curves"])
+            gens = np.arange(1, curves.shape[1] + 1)
+            fig, ax = plt.subplots(figsize=(6.5, 4))
+            for idx, c in enumerate(curves):
+                ax.plot(gens, c, linestyle="--", alpha=0.5, label=f"Run {idx+1}")
+            ax.plot(gens, curves.mean(axis=0), "k-o", linewidth=2, label="Mean Best-so-far")
+            ax.set_xlabel("Generasi")
+            ax.set_ylabel("Fitness")
+            ax.set_title("Konvergensi GA Lintas Independent Runs")
+            ax.legend()
+            ax.grid(alpha=0.3)
+            plt.tight_layout()
+            st.pyplot(fig)
+
+        st.markdown("---")
+        col_sel, col_elim = st.columns(2)
+        with col_sel:
+            st.success(f"**Indeks Fitur Terpilih ({len(ga_res['selected_idx'])} fitur):**")
+            st.code(str(ga_res["selected_idx"]), language="python")
+        with col_elim:
+            st.error(f"**Indeks Fitur Dieliminasi ({len(ga_res['eliminated_idx'])} fitur):**")
+            st.code(str(ga_res["eliminated_idx"]), language="python")
+
 
 # ==============================================================================
-# HALAMAN 4: PSO OPTIMIZATION (REVISI: DITAMBAH MENJADI 4 MODEL PEMBANDING)
+# HALAMAN 4: PSO OPTIMIZATION (REVISI: DITAMBAH 2 MODEL PEMBANDING -> 4 MODEL)
 # ==============================================================================
 elif page == "4. PSO Optimization":
-    st.title("🐝 Particle Swarm Optimization (PSO) Hyperparameter Tuning")
-    st.markdown(
-        r"""
-        PSO mencari kombinasi optimal **5 hiperparameter 1D-CNN** (`filters`, `kernel`, `dense`, `dropout`, `log_lr`)
-        dengan meminimalkan fungsi objektif $\text{Objective} = 1 - \text{Acc}_{\text{val (Batch 2\&3)}}$
-        menggunakan 8 partikel selama 8 iterasi pada 3 *independent runs*.
-        """
+    st.title("🐝 Particle Swarm Optimization (PSO) – Hyperparameter Tuning")
+
+    pso_d = load_json_safe("pso_result_D_GA_PSO.json")
+    pso_c = load_json_safe("pso_result_C_PSO.json")
+
+    if pso_d is None and pso_c is None:
+        st.warning("File hasil PSO (`pso_result_D_GA_PSO.json`) belum ditemukan. Jalankan Notebook C & D terlebih dahulu.")
+    else:
+        choice = st.radio(
+            "Pilih Skenario PSO yang Ditampilkan:",
+            ["Model D: PSO pada Fitur Terpilih GA (Hybrid Utama)", "Model C: PSO pada Seluruh 128 Fitur"],
+            horizontal=True,
+        )
+        pso_res = pso_d if "Model D" in choice and pso_d is not None else pso_c
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Global Best Fitness (1 - Val Acc)", f"{pso_res['best']:.4f}")
+        c2.metric("Best Validation Accuracy", f"{1 - pso_res['best']:.4f}")
+        c3.metric("Mean Fitness (3 Runs)", f"{pso_res['mean']:.4f}")
+        c4.metric("Std Fitness", f"{pso_res['std']:.4f}")
+
+        col1, col2 = st.columns([1, 1.4])
+        with col1:
+            st.markdown("#### Ruang Pencarian (*Search Space*)")
+            df_space = pd.DataFrame(
+                [
+                    {"Hyperparameter": k, "Batas Bawah": v[0], "Batas Atas": v[1]}
+                    for k, v in pso_res["search_space"].items()
+                ]
+            )
+            st.dataframe(df_space, use_container_width=True, hide_index=True)
+
+            st.markdown("#### Parameter Swarm")
+            st.json(pso_res["swarm_params"])
+
+        with col2:
+            st.markdown("#### Kurva Konvergensi PSO (*Global Best*)")
+            curves = np.array(pso_res["convergence_curves"])
+            iters = np.arange(0, curves.shape[1])
+            fig, ax = plt.subplots(figsize=(6.5, 4))
+            for idx, c in enumerate(curves):
+                ax.plot(iters, c, linestyle="--", alpha=0.5, label=f"Run {idx+1}")
+            ax.plot(iters, curves.mean(axis=0), "k-o", linewidth=2, label="Mean Global Best")
+            ax.set_xlabel("Iterasi")
+            ax.set_ylabel("Fitness (1 - Val Accuracy)")
+            ax.set_title(f"Konvergensi PSO ({pso_res['tag']})")
+            ax.legend()
+            ax.grid(alpha=0.3)
+            plt.tight_layout()
+            st.pyplot(fig)
+
+        st.markdown("---")
+        st.markdown("#### Konfigurasi *Hyperparameter* Terbaik (*Global Best*)")
+        cfg = pso_res["best_config"]
+        hc1, hc2, hc3, hc4, hc5 = st.columns(5)
+        hc1.metric("Conv1D Filters", cfg["filters"])
+        hc2.metric("Kernel Size", cfg["kernel"])
+        hc3.metric("Dense Units", cfg["dense"])
+        hc4.metric("Dropout Rate", cfg["dropout"])
+        hc5.metric("Learning Rate", f"{cfg['lr']:.6f}")
+
+    # REVISI HALAMAN 4: Perbandingan 4 Model (2 Tanpa PSO vs 2 Dengan PSO)
+    st.markdown("---")
+    st.markdown("### Perbandingan 4 Konfigurasi Model (Tanpa PSO vs Dengan PSO)")
+    st.caption(
+        "Membandingkan 2 skenario tanpa PSO (`A_baseline` & `B_GA_NN` dengan hyperparameter default) "
+        "terhadap 2 skenario dengan optimasi PSO (`C_PSO_NN` & `D_GA_PSO_NN`)."
     )
 
     res_a = load_json_safe("results_A_baseline.json") or {}
-    res_b = load_json_safe("results_B_ga_nn.json") or {}
+    res_b = load_json_safe("results_B_GA_NN.json") or {}
     res_c = load_json_safe("results_C_PSO_NN.json") or {}
     res_d = load_json_safe("results_D_GA_PSO_NN.json") or {}
 
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Best Val Acc (Model D)", "86,68%", "Fitness: 0,1332 ± 0,0029")
-    k2.metric("Best Val Acc (Model C)", "81,74%", "Fitness: 0,1826 ± 0,0204")
-    k3.metric("Optimal Filters & Kernel", "16 filters | k = 3", "Ramping & Tahan Noise")
-    k4.metric("Optimal Dense & LR", "89 units | lr = 0,0027", "Dropout = 0,124")
+    cfg_c = pso_c["best_config"] if pso_c else {"filters": 44, "kernel": 6, "dense": 81, "dropout": 0.5, "lr": 0.01}
+    cfg_d = pso_d["best_config"] if pso_d else {"filters": 16, "kernel": 3, "dense": 89, "dropout": 0.124, "lr": 0.00272}
 
-    st.markdown("---")
-    st.subheader("Perbandingan 4 Konfigurasi Model (Tanpa PSO vs Dengan PSO)")
-    st.caption(
-        "Menampilkan 4 skenario lengkap untuk membandingkan efek optimasi PSO baik pada ruang 128 fitur mentah "
-        "maupun ruang 54 fitur terpilih GA terhadap konfigurasi default tanpa PSO."
-    )
+    acc_a = res_a.get("summary", {}).get("accuracy", {}).get("mean", 0.3785)
+    acc_b = res_b.get("summary", {}).get("accuracy", {}).get("mean", 0.4673)
+    acc_c = res_c.get("summary", {}).get("accuracy", {}).get("mean", 0.2911)
+    acc_d = res_d.get("summary", {}).get("accuracy", {}).get("mean", 0.4735)
 
-    df_4models = pd.DataFrame(
+    par_a = res_a.get("n_params", 64870)
+    par_b = res_b.get("n_params", 26982)
+    par_c = res_c.get("n_params", 218285)
+    par_d = res_d.get("n_params", 37717)
+
+    df_4m = pd.DataFrame(
         [
             {
-                "Model": "Model A: Baseline 1D-CNN",
-                "Status PSO": "Tanpa PSO (Default)",
+                "Model": "Model A (A_baseline)",
+                "Optimasi": "Tanpa PSO (Default)",
                 "Fitur": 128,
                 "Filters": 32,
                 "Kernel": 3,
                 "Dense": 64,
                 "Dropout": 0.300,
-                "Learning Rate": 0.00100,
-                "Parameter": res_a.get("n_params", 64870),
-                "Test Acc (Batch 4–10)": f"{res_a.get('summary', {}).get('accuracy', {}).get('mean', 0.3785)*100:.2f}%",
+                "LR": 0.00100,
+                "Parameter": par_a,
+                "Test Accuracy": f"{acc_a:.4f}",
                 "Macro F1": f"{res_a.get('summary', {}).get('f1_macro', {}).get('mean', 0.2921):.4f}",
             },
             {
-                "Model": "Model B: GA + 1D-CNN",
-                "Status PSO": "Tanpa PSO (Default)",
+                "Model": "Model B (B_GA_NN)",
+                "Optimasi": "Seleksi GA + Tanpa PSO",
                 "Fitur": 54,
                 "Filters": 32,
                 "Kernel": 3,
                 "Dense": 64,
                 "Dropout": 0.300,
-                "Learning Rate": 0.00100,
-                "Parameter": res_b.get("n_params", 26982),
-                "Test Acc (Batch 4–10)": f"{res_b.get('summary', {}).get('accuracy', {}).get('mean', 0.4673)*100:.2f}%",
+                "LR": 0.00100,
+                "Parameter": par_b,
+                "Test Accuracy": f"{acc_b:.4f}",
                 "Macro F1": f"{res_b.get('summary', {}).get('f1_macro', {}).get('mean', 0.3628):.4f}",
             },
             {
-                "Model": "Model C: PSO + 1D-CNN",
-                "Status PSO": "Dengan PSO (128 Fitur)",
+                "Model": "Model C (C_PSO_NN)",
+                "Optimasi": "Optimasi PSO (128 Fitur)",
                 "Fitur": 128,
-                "Filters": res_c.get("config", {}).get("filters", 44),
-                "Kernel": res_c.get("config", {}).get("kernel", 6),
-                "Dense": res_c.get("config", {}).get("dense", 81),
-                "Dropout": round(res_c.get("config", {}).get("dropout", 0.500), 3),
-                "Learning Rate": round(res_c.get("config", {}).get("lr", 0.01000), 5),
-                "Parameter": res_c.get("n_params", 218285),
-                "Test Acc (Batch 4–10)": f"{res_c.get('summary', {}).get('accuracy', {}).get('mean', 0.2911)*100:.2f}%",
+                "Filters": cfg_c["filters"],
+                "Kernel": cfg_c["kernel"],
+                "Dense": cfg_c["dense"],
+                "Dropout": round(cfg_c["dropout"], 3),
+                "LR": round(cfg_c["lr"], 5),
+                "Parameter": par_c,
+                "Test Accuracy": f"{acc_c:.4f}",
                 "Macro F1": f"{res_c.get('summary', {}).get('f1_macro', {}).get('mean', 0.2019):.4f}",
             },
             {
-                "Model": "Model D: GA + PSO + 1D-CNN",
-                "Status PSO": "Dengan PSO (54 Fitur GA)",
+                "Model": "Model D (D_GA_PSO_NN)",
+                "Optimasi": "Seleksi GA + Optimasi PSO",
                 "Fitur": 54,
-                "Filters": res_d.get("config", {}).get("filters", 16),
-                "Kernel": res_d.get("config", {}).get("kernel", 3),
-                "Dense": res_d.get("config", {}).get("dense", 89),
-                "Dropout": round(res_d.get("config", {}).get("dropout", 0.124), 3),
-                "Learning Rate": round(res_d.get("config", {}).get("lr", 0.00272), 5),
-                "Parameter": res_d.get("n_params", 37717),
-                "Test Acc (Batch 4–10)": f"{res_d.get('summary', {}).get('accuracy', {}).get('mean', 0.4735)*100:.2f}%",
+                "Filters": cfg_d["filters"],
+                "Kernel": cfg_d["kernel"],
+                "Dense": cfg_d["dense"],
+                "Dropout": round(cfg_d["dropout"], 3),
+                "LR": round(cfg_d["lr"], 5),
+                "Parameter": par_d,
+                "Test Accuracy": f"{acc_d:.4f}",
                 "Macro F1": f"{res_d.get('summary', {}).get('f1_macro', {}).get('mean', 0.3670):.4f}",
             },
         ]
     )
-    st.dataframe(df_4models, use_container_width=True, hide_index=True)
+    st.dataframe(df_4m, use_container_width=True, hide_index=True)
 
-    fig_pso, (ax_p1, ax_p2) = plt.subplots(1, 2, figsize=(11, 3.6))
-    labels_4m = ["Model A\n(Baseline)", "Model B\n(GA+CNN)", "Model C\n(PSO+CNN)", "Model D\n(GA+PSO+CNN)"]
-    accs_4m = [37.85, 46.73, 29.11, 47.35]
-    params_4m = [64.87, 26.98, 218.29, 37.72]
-    cols_4m = ["#8D99AE", "#457B9D", "#E63946", "#2A9D8F"]
+    fig_4m, (ax_4a, ax_4b) = plt.subplots(1, 2, figsize=(11, 3.5))
+    names_4m = ["A_baseline\n(No PSO)", "B_GA_NN\n(No PSO)", "C_PSO_NN\n(PSO 128)", "D_GA_PSO_NN\n(PSO 54)"]
+    colors_4m = ["#718096", "#3182CE", "#E53E3E", "#38A169"]
 
-    b1 = ax_p1.bar(labels_4m, accs_4m, color=cols_4m)
-    ax_p1.set_title("Akurasi Uji Masa Depan (Batch 4–10)")
-    ax_p1.set_ylabel("Akurasi (%)")
-    ax_p1.set_ylim(0, 58)
-    ax_p1.grid(axis="y", alpha=0.3)
-    for b in b1:
-        ax_p1.text(b.get_x() + b.get_width() / 2, b.get_height() + 1, f"{b.get_height():.2f}%", ha="center", fontsize=9)
+    bars_a = ax_4a.bar(names_4m, [acc_a * 100, acc_b * 100, acc_c * 100, acc_d * 100], color=colors_4m)
+    ax_4a.set_title("Akurasi Data Uji (Batch 4–10)")
+    ax_4a.set_ylabel("Accuracy (%)")
+    ax_4a.set_ylim(0, 60)
+    ax_4a.grid(axis="y", alpha=0.3)
+    for b in bars_a:
+        ax_4a.text(b.get_x() + b.get_width() / 2, b.get_height() + 1, f"{b.get_height():.2f}%", ha="center", fontsize=8.5)
 
-    b2 = ax_p2.bar(labels_4m, params_4m, color=cols_4m)
-    ax_p2.set_title("Kompleksitas Model (Ribu Parameter)")
-    ax_p2.set_ylabel("Parameter (K)")
-    ax_p2.set_ylim(0, 250)
-    ax_p2.grid(axis="y", alpha=0.3)
-    for b in b2:
-        ax_p2.text(b.get_x() + b.get_width() / 2, b.get_height() + 4, f"{b.get_height():.1f}K", ha="center", fontsize=9)
+    bars_p = ax_4b.bar(names_4m, [par_a / 1000, par_b / 1000, par_c / 1000, par_d / 1000], color=colors_4m)
+    ax_4b.set_title("Jumlah Parameter Arsitektur (Ribu)")
+    ax_4b.set_ylabel("Parameter (K)")
+    ax_4b.set_ylim(0, 250)
+    ax_4b.grid(axis="y", alpha=0.3)
+    for b in bars_p:
+        ax_4b.text(b.get_x() + b.get_width() / 2, b.get_height() + 4, f"{b.get_height():.1f}K", ha="center", fontsize=8.5)
 
     plt.tight_layout()
-    st.pyplot(fig_pso)
+    st.pyplot(fig_4m)
+
 
 # ==============================================================================
-# HALAMAN 5: NEURAL NETWORK (REVISI: DITAMBAH SELURUH MODEL A - E + INSPEKTOR)
+# HALAMAN 5: NEURAL NETWORK (REVISI: DITAMBAH SELURUH MODEL A - E)
 # ==============================================================================
 elif page == "5. Neural Network":
-    st.title("🧠 Arsitektur & Pelatihan 1D-Convolutional Neural Network (1D-CNN)")
-    st.markdown(
-        "Perbandingan menyeluruh arsitektur jaringan saraf konvolusional 1D pada **seluruh variasi model (Model A hingga Model E)** "
-        "beserta rincian dimensi tensor di setiap lapisan."
-    )
+    st.title("🧠 Neural Network Classifier (1D-CNN)")
 
-    nn_models = {
-        "Model A: Baseline 1D-CNN (128 Fitur)": {
-            "n_features": 128,
-            "filters": 32,
-            "kernel": 3,
-            "dense": 64,
-            "dropout": 0.30,
-            "lr": 0.001,
-            "params": 64870,
-            "acc_mean": 37.85,
-            "acc_std": 4.27,
-            "f1_mean": 0.2921,
-            "note": "Model dasar pada seluruh 128 fitur tanpa seleksi fitur GA maupun tuning PSO.",
-        },
-        "Model B: GA + 1D-CNN (54 Fitur)": {
-            "n_features": 54,
-            "filters": 32,
-            "kernel": 3,
-            "dense": 64,
-            "dropout": 0.30,
-            "lr": 0.001,
-            "params": 26982,
-            "acc_mean": 46.73,
-            "acc_std": 1.38,
-            "f1_mean": 0.3628,
-            "note": "Arsitektur default pada 54 fitur pilihan GA; parameter berkurang 58,4% dan akurasi naik +8,88%.",
-        },
-        "Model C: PSO + 1D-CNN (128 Fitur)": {
-            "n_features": 128,
-            "filters": 44,
-            "kernel": 6,
-            "dense": 81,
-            "dropout": 0.50,
-            "lr": 0.01,
-            "params": 218285,
-            "acc_mean": 29.11,
-            "acc_std": 5.07,
-            "f1_mean": 0.2019,
-            "note": "PSO pada 128 fitur mentah menghasilkan kapasitas terlalu besar (218.285 parameter) sehingga overfitting.",
-        },
-        "Model D: GA + PSO + 1D-CNN (54 Fitur)": {
-            "n_features": 54,
-            "filters": 16,
-            "kernel": 3,
-            "dense": 89,
-            "dropout": 0.124,
-            "lr": 0.00272,
-            "params": 37717,
-            "acc_mean": 47.35,
-            "acc_std": 0.68,
-            "f1_mean": 0.3670,
-            "note": "Konfigurasi optimal: arsitektur ramping (37.717 parameter), akurasi tertinggi (47,35%), dan paling stabil (±0,68%).",
-        },
-        "Model E: GA + PSO + 1D-CNN + Mamdani Fuzzy (Sistem Lengkap)": {
-            "n_features": 54,
-            "filters": 16,
-            "kernel": 3,
-            "dense": 89,
-            "dropout": 0.124,
-            "lr": 0.00272,
-            "params": 37717,
-            "acc_mean": 47.35,
-            "acc_std": 0.68,
-            "f1_mean": 0.3670,
-            "note": "Menggunakan backbone Model D yang terhubung ke Mamdani FIS untuk memfilter prediksi aman (63,75%) vs berisiko (17,76%).",
-        },
-    }
+    res_a = load_json_safe("results_A_baseline.json")
+    res_b = load_json_safe("results_B_GA_NN.json")
+    res_c = load_json_safe("results_C_PSO_NN.json")
+    res_d = load_json_safe("results_D_GA_PSO_NN.json")
+    res_e = load_json_safe("results_E_GA_PSO_NN_FUZZY.json")
+    pso_c = load_json_safe("pso_result_C_PSO.json")
+    pso_d = load_json_safe("pso_result_D_GA_PSO.json")
 
-    st.subheader("Tabel Komparasi Arsitektur Seluruh Model (Model A – Model E)")
-    df_nn_summary = pd.DataFrame(
-        [
-            {
-                "Model": name,
-                "Input Shape": f"({cfg['n_features']}, 1)",
-                "Conv1D": f"{cfg['filters']} filters, k={cfg['kernel']}",
-                "Dense & Dropout": f"{cfg['dense']} units, p={cfg['dropout']}",
-                "LR": cfg["lr"],
-                "Total Parameter": f"{cfg['params']:,}",
-                "Test Acc (Batch 4–10)": f"{cfg['acc_mean']:.2f}% ± {cfg['acc_std']:.2f}%",
-                "Macro F1": f"{cfg['f1_mean']:.4f}",
-            }
-            for name, cfg in nn_models.items()
-        ]
-    )
-    st.dataframe(df_nn_summary, use_container_width=True, hide_index=True)
+    if res_d is None:
+        st.warning("File `artifacts/results_D_GA_PSO_NN.json` belum ditemukan.")
+    else:
+        summ = res_d["summary"]
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Test Accuracy (Best)", f"{summ['accuracy']['mean']:.4f}", f"± {summ['accuracy']['std']:.4f}")
+        c2.metric("Macro F1-Score", f"{summ['f1_macro']['mean']:.4f}", f"± {summ['f1_macro']['std']:.4f}")
+        c3.metric("Macro Precision", f"{summ['precision_macro']['mean']:.4f}")
+        c4.metric("Macro Recall", f"{summ['recall_macro']['mean']:.4f}")
+        c5.metric("Total Parameter", f"{res_d['n_params']:,}", f"{res_d['n_features']} fitur input")
 
-    st.markdown("---")
-    st.subheader("Inspektor Detail Lapisan (Layer-by-Layer Architecture)")
-    chosen_model_name = st.selectbox(
-        "Pilih Model untuk Menginspeksi Rincian Lapisan 1D-CNN:",
-        list(nn_models.keys()),
-        index=3,
-    )
-    m = nn_models[chosen_model_name]
-    st.info(m["note"])
+        # REVISI HALAMAN 5: Komparasi & Inspektor Seluruh Model Neural Network (A - E)
+        st.markdown("---")
+        st.markdown("### Komparasi Arsitektur Seluruh Model 1D-CNN (Model A – Model E)")
 
-    conv_len = m["n_features"] - m["kernel"] + 1
-    pool_len = conv_len // 2
-    flat_len = pool_len * m["filters"]
+        cfg_c = pso_c["best_config"] if pso_c else {"filters": 44, "kernel": 6, "dense": 81, "dropout": 0.5, "lr": 0.01}
+        cfg_d = pso_d["best_config"] if pso_d else {"filters": 16, "kernel": 3, "dense": 89, "dropout": 0.124, "lr": 0.00272}
 
-    df_layers = pd.DataFrame(
-        [
-            {"Urutan": 1, "Layer": "InputLayer", "Output Shape": f"(None, {m['n_features']}, 1)", "Fungsi": "Menerima vektor fitur sensor ternormalisasi MinMaxScaler"},
-            {"Urutan": 2, "Layer": "Conv1D + ReLU", "Output Shape": f"(None, {conv_len}, {m['filters']})", "Fungsi": f"Mengekstraksi pola lokal dengan {m['filters']} filter (kernel={m['kernel']})"},
-            {"Urutan": 3, "Layer": "BatchNormalization", "Output Shape": f"(None, {conv_len}, {m['filters']})", "Fungsi": "Menjaga kestabilan distribusi aktivasi selama pelatihan"},
-            {"Urutan": 4, "Layer": "MaxPooling1D (pool=2)", "Output Shape": f"(None, {pool_len}, {m['filters']})", "Fungsi": "Merangkum fitur dominan dan mengurangi sensitivitas pergeseran"},
-            {"Urutan": 5, "Layer": "Flatten", "Output Shape": f"(None, {flat_len})", "Fungsi": "Mengubah peta fitur 2D menjadi vektor 1D"},
-            {"Urutan": 6, "Layer": "Dense + ReLU", "Output Shape": f"(None, {m['dense']})", "Fungsi": f"Lapisan tersembunyi klasifikasi ({m['dense']} neuron)"},
-            {"Urutan": 7, "Layer": "Dropout", "Output Shape": f"(None, {m['dense']})", "Fungsi": f"Regularisasi acak {m['dropout']*100:.1f}% untuk mencegah overfitting"},
-            {"Urutan": 8, "Layer": "Dense + Softmax", "Output Shape": "(None, 6)", "Fungsi": "Menghasilkan distribusi probabilitas 6 senyawa gas"},
-        ]
-    )
-    st.dataframe(df_layers, use_container_width=True, hide_index=True)
+        all_nn_catalog = {
+            "Model A: A_baseline (128 Fitur, Default CNN)": {
+                "res": res_a, "n_features": 128, "filters": 32, "kernel": 3, "dense": 64, "dropout": 0.30, "lr": 0.001,
+                "params": res_a["n_params"] if res_a else 64870,
+                "desc": "Arsitektur 1D-CNN standar pada 128 fitur tanpa seleksi GA dan tanpa optimasi PSO.",
+            },
+            "Model B: B_GA_NN (54 Fitur GA, Default CNN)": {
+                "res": res_b, "n_features": 54, "filters": 32, "kernel": 3, "dense": 64, "dropout": 0.30, "lr": 0.001,
+                "params": res_b["n_params"] if res_b else 26982,
+                "desc": "Arsitektur standar pada 54 fitur pilihan GA; jumlah parameter menyusut 58,4% dibanding Baseline.",
+            },
+            "Model C: C_PSO_NN (128 Fitur, PSO-Tuned CNN)": {
+                "res": res_c, "n_features": 128,
+                "filters": cfg_c["filters"], "kernel": cfg_c["kernel"], "dense": cfg_c["dense"],
+                "dropout": round(cfg_c["dropout"], 3), "lr": round(cfg_c["lr"], 5),
+                "params": res_c["n_params"] if res_c else 218285,
+                "desc": "PSO pada 128 fitur mentah memilih kapasitas besar (218.285 parameter) sehingga rentan overfitting terhadap drift.",
+            },
+            "Model D: D_GA_PSO_NN (54 Fitur GA, PSO-Tuned CNN)": {
+                "res": res_d, "n_features": 54,
+                "filters": cfg_d["filters"], "kernel": cfg_d["kernel"], "dense": cfg_d["dense"],
+                "dropout": round(cfg_d["dropout"], 3), "lr": round(cfg_d["lr"], 5),
+                "params": res_d["n_params"] if res_d else 37717,
+                "desc": "Model klasifikasi terbaik: arsitektur ramping (37.717 parameter), akurasi tertinggi & paling stabil.",
+            },
+            "Model E: E_GA_PSO_NN_FUZZY (Model D + Mamdani FIS)": {
+                "res": res_e if res_e else res_d, "n_features": 54,
+                "filters": cfg_d["filters"], "kernel": cfg_d["kernel"], "dense": cfg_d["dense"],
+                "dropout": round(cfg_d["dropout"], 3), "lr": round(cfg_d["lr"], 5),
+                "params": res_d["n_params"] if res_d else 37717,
+                "desc": "Menggunakan jaringan 1D-CNN identik dengan Model D ditambah lapisan Mamdani Fuzzy Risk pasca-klasifikasi.",
+            },
+        }
+
+        df_nn_models = pd.DataFrame(
+            [
+                {
+                    "Model": k,
+                    "Input Shape": f"({v['n_features']}, 1)",
+                    "Conv1D": f"{v['filters']} filters, k={v['kernel']}",
+                    "Dense & Dropout": f"{v['dense']} units, p={v['dropout']}",
+                    "LR": v["lr"],
+                    "Total Parameter": f"{v['params']:,}",
+                    "Test Accuracy": f"{v['res']['summary']['accuracy']['mean']:.4f} ± {v['res']['summary']['accuracy']['std']:.4f}" if v["res"] else "-",
+                    "Macro F1": f"{v['res']['summary']['f1_macro']['mean']:.4f}" if v["res"] else "-",
+                }
+                for k, v in all_nn_catalog.items()
+            ]
+        )
+        st.dataframe(df_nn_models, use_container_width=True, hide_index=True)
+
+        selected_nn_label = st.selectbox(
+            "Pilih Model Neural Network untuk Melihat Detail Arsitektur & Kurva Stabilitas:",
+            list(all_nn_catalog.keys()),
+            index=3,
+        )
+        sel_cfg = all_nn_catalog[selected_nn_label]
+        st.info(sel_cfg["desc"])
+
+        col1, col2 = st.columns([1.1, 1.3])
+        with col1:
+            st.markdown(
+                """
+                #### Mengapa Menggunakan 1D-CNN?
+                - **Ekstraksi Pola Lokal Antar-Sensor:** Lapisan konvolusi 1D (`Conv1D`) mampu
+                  menangkap korelasi lokal antar-fitur respons sensor gas yang berdekatan.
+                - **Efisiensi Parameter:** Kombinasi `Conv1D` dan `MaxPooling1D` menekan jumlah
+                  parameter dibandingkan MLP penuh pada 128 fitur, sehingga mengurangi risiko
+                  *overfitting* pada data *training* Batch 1.
+                - **Regularisasi:** Penggunaan `Dropout` dan `EarlyStopping` menjaga kemampuan
+                  generalisasi pada batch uji masa depan (Batch 4–10).
+                """
+            )
+            st.markdown(f"#### Struktur Lapisan ({selected_nn_label.split(':')[0]})")
+            if "Model D" in selected_nn_label or "Model E" in selected_nn_label:
+                model, _, _ = load_artifacts()
+                layer_rows = [
+                    {
+                        "Layer": lyr.name,
+                        "Type": lyr.__class__.__name__,
+                        "Output Shape": str(getattr(lyr, "output_shape", "-")),
+                        "Params": lyr.count_params(),
+                    }
+                    for lyr in model.layers
+                ]
+            else:
+                conv_out = sel_cfg["n_features"] - sel_cfg["kernel"] + 1
+                pool_out = conv_out // 2
+                flat_out = pool_out * sel_cfg["filters"]
+                p_conv = sel_cfg["kernel"] * 1 * sel_cfg["filters"] + sel_cfg["filters"]
+                p_dense1 = flat_out * sel_cfg["dense"] + sel_cfg["dense"]
+                p_dense2 = sel_cfg["dense"] * 6 + 6
+                layer_rows = [
+                    {"Layer": "input_layer", "Type": "InputLayer", "Output Shape": f"(None, {sel_cfg['n_features']}, 1)", "Params": 0},
+                    {"Layer": "conv1d", "Type": "Conv1D", "Output Shape": f"(None, {conv_out}, {sel_cfg['filters']})", "Params": p_conv},
+                    {"Layer": "max_pooling1d", "Type": "MaxPooling1D", "Output Shape": f"(None, {pool_out}, {sel_cfg['filters']})", "Params": 0},
+                    {"Layer": "flatten", "Type": "Flatten", "Output Shape": f"(None, {flat_out})", "Params": 0},
+                    {"Layer": "dense", "Type": "Dense", "Output Shape": f"(None, {sel_cfg['dense']})", "Params": p_dense1},
+                    {"Layer": "dropout", "Type": "Dropout", "Output Shape": f"(None, {sel_cfg['dense']})", "Params": 0},
+                    {"Layer": "output_softmax", "Type": "Dense", "Output Shape": "(None, 6)", "Params": p_dense2},
+                ]
+            st.dataframe(pd.DataFrame(layer_rows), use_container_width=True, hide_index=True)
+
+        with col2:
+            st.markdown(f"#### Performa Akurasi Lintas Waktu ({selected_nn_label.split(':')[0]})")
+            active_res = sel_cfg["res"] if sel_cfg["res"] is not None else res_d
+            seeds_data = active_res["seeds"]
+            batch_ids = [str(b) for b in TEST_B]
+            fig, ax = plt.subplots(figsize=(6.5, 4))
+            for sd in seeds_data:
+                accs = [sd["per_batch_acc"][b] for b in batch_ids]
+                ax.plot(TEST_B, accs, marker="o", alpha=0.6, label=f"Seed {sd['seed']}")
+            mean_accs = [np.mean([sd["per_batch_acc"][b] for sd in seeds_data]) for b in batch_ids]
+            ax.plot(TEST_B, mean_accs, "k-s", linewidth=2.2, label="Mean (3 Seeds)")
+            ax.set_xlabel("Batch Uji (Urutan Waktu)")
+            ax.set_ylabel("Accuracy")
+            ax.set_ylim(0, 1.05)
+            ax.set_title(f"Stabilitas Akurasi {selected_nn_label.split(':')[0]} pada Batch 4–10")
+            ax.legend()
+            ax.grid(alpha=0.3)
+            plt.tight_layout()
+            st.pyplot(fig)
+
+        st.markdown("#### Detail Evaluasi per Seed (`FINAL_SEEDS = [42, 43, 44]`)")
+        df_seeds = pd.DataFrame(
+            [
+                {
+                    "Seed": s["seed"],
+                    "Accuracy": round(s["accuracy"], 4),
+                    "Macro Precision": round(s["precision_macro"], 4),
+                    "Macro Recall": round(s["recall_macro"], 4),
+                    "Macro F1-Score": round(s["f1_macro"], 4),
+                    "Mean Batch Acc": round(s["mean_batch_acc"], 4),
+                }
+                for s in active_res["seeds"]
+            ]
+        )
+        st.dataframe(df_seeds, use_container_width=True, hide_index=True)
+
 
 # ==============================================================================
-# HALAMAN 6: FUZZY INFERENCE (REVISI: DASAR PARAMETER & SIMULATOR 4 TAHAP)
+# HALAMAN 6: FUZZY INFERENCE (REVISI: DASAR PARAMETER & SIMULATOR DIPERJELAS)
 # ==============================================================================
 elif page == "6. Fuzzy Inference":
-    st.title("🎛️ Mamdani Fuzzy Inference System (FIS) — Evaluasi Risiko Drift")
+    st.title("🎛️ Mamdani Fuzzy Inference System (Drift Risk Layer)")
+    st.markdown(
+        """
+        Sistem *Fuzzy Logic* (tipe **Mamdani**, agregasi *min-max*, defuzzifikasi **centroid**)
+        berfungsi sebagai lapisan pendukung keputusan (*decision-support layer*) untuk menilai
+        seberapa andal hasil prediksi Neural Network saat menghadapi *sensor drift*:
+        - **Input 1 (`confidence`):** Probabilitas maksimum *softmax* dari 1D-CNN ($0 - 1$).
+        - **Input 2 (`ood_ratio`):** Proporsi fitur terpilih yang keluar dari rentang normalisasi data *train* $[0, 1]$ ($0 - 1$).
+        - **Output (`drift_risk`):** Skor risiko *drift* ($0 - 100$) dengan 4 kategori: **Low, Medium, High, Critical**.
+        """
+    )
 
-    with st.expander("📌 Dasar Penentuan Parameter Percobaan & Fungsi Keanggotaan (Klik untuk Penjelasan)", expanded=True):
+    # REVISI HALAMAN 6 (BAGIAN 1): Dasar Penentuan Parameter Percobaan
+    with st.expander("📌 Dasar Penentuan Parameter Percobaan & Batas Fungsi Keanggotaan (Klik untuk Detail)", expanded=True):
         st.markdown(
             r"""
-            Batas domain setiap fungsi keanggotaan (*Membership Function*) dan 9 aturan inferensi ditetapkan berdasarkan **karakteristik matematis klasifikasi 6 kelas** serta **distribusi empiris pergeseran data validasi (`Batch 2–3`)**:
-            1. **Variabel Input 1 — `Confidence` (Probabilitas Maksimum Softmax, $[0, 1]$):**
-               - Untuk klasifikasi **6 senyawa gas**, peluang tebakan acak seragam adalah $\frac{1}{6} \approx 0{,}167$.
-               - **Low `(0.00, 0.00, 0.40, 0.60)`:** Nilai probabilitas di bawah `0,40` menandakan model mengalami ambiguitas di antara beberapa kelas gas.
-               - **Medium `(0.40, 0.60, 0.60, 0.80)`:** Zona keyakinan moderat dengan titik puncak di `0,60`.
-               - **High `(0.60, 0.85, 1.00, 1.00)`:** Model sangat yakin terhadap satu kelas gas ($\ge 0{,}85$ mencapai $\mu = 1{,}0$).
-            2. **Variabel Input 2 — `OOD / Drift Ratio` (Proporsi Fitur Keluar Rentang Kalibrasi $[0, 1]$):**
-               - Diukur dari persentase **54 fitur pilihan GA** yang nilainya melampaui batas `[0, 1]` hasil `MinMaxScaler` yang hanya dikalibrasi pada `Batch 1`.
-               - Berdasarkan observasi empiris pada `Batch 2–3` (di mana rata-rata `OOD Ratio` tercatat `0,4%–3,0%`), ditetapkan tiga zona:
-                 - **Low `(0.00, 0.00, 0.10, 0.30)`:** Pergeseran $\le 10\%$ ($\le 5$ dari 54 fitur) masih dianggap kondisi sensor normal.
-                 - **Medium `(0.10, 0.35, 0.35, 0.60)`:** Pergeseran `10%–60%` (puncak `35%`) menunjukkan mulai terjadinya *sensor drift*.
-                 - **High `(0.30, 0.60, 1.00, 1.00)`:** Lebih dari `30%–60%` fitur keluar dari rentang kalibrasi awal (*drift* ekstrem).
-            3. **Variabel Output — `Drift Risk Score` ($[0, 100]$) & Defuzzifikasi Centroid:**
-               - Dibagi menjadi empat kategori operasional: **Low `(0, 0, 20, 40)`**, **Medium `(25, 45, 45, 65)`**, **High `(50, 70, 70, 85)`**, dan **Critical `(70, 90, 100, 100)`** dengan tumpang tindih (*overlap*) `15–20` poin agar perubahan skor berlangsung mulus (*smooth*).
+            Batas domain setiap fungsi keanggotaan (*Membership Function*) dan basis aturan ditetapkan secara terukur
+            berdasarkan **teori peluang klasifikasi 6 kelas** dan **distribusi empiris pergeseran fitur pada data validasi (`Batch 2–3`)**:
+            1. **Penentuan Batas Input 1 — `Confidence` ($[0, 1]$):**
+               - Karena terdapat **6 kelas senyawa gas**, tebakan acak murni (*uniform random guess*) memiliki probabilitas $\frac{1}{6} \approx 0{,}167$.
+               - **Low (`[0.00, 0.00, 0.40, 0.60]`):** Probabilitas di bawah `0,40` menunjukkan jaringan saraf mengalami keraguan antar-kelas gas.
+               - **Medium (`[0.40, 0.60, 0.60, 0.80]`):** Zona transisi keyakinan menengah dengan titik puncak derajat keanggotaan di `0,60`.
+               - **High (`[0.60, 0.85, 1.00, 1.00]`):** Prediksi dominan yang sangat meyakinkan ($\ge 0{,}85$ mencapai keanggotaan penuh $\mu = 1{,}0$).
+            2. **Penentuan Batas Input 2 — `OOD / Drift Ratio` ($[0, 1]$):**
+               - Dihitung dari persentase **54 fitur pilihan GA** yang nilainya melampaui rentang kalibrasi `Batch 1` (`[0, 1]` dengan toleransi $\pm 5\%$).
+               - Berdasarkan observasi empiris pada `Batch 2–3` (rata-rata `OOD Ratio` masih rendah di kisaran `0,4%–3,0%`), ditetapkan:
+                 - **Low (`[0.00, 0.00, 0.10, 0.30]`):** Pergeseran $\le 10\%$ ($\le 5$ dari 54 fitur) masih berada dalam batas toleransi normal.
+                 - **Medium (`[0.10, 0.35, 0.35, 0.60]`):** Pergeseran `10%–60%` (puncak `35%`) menandakan gejala awal *sensor drift*.
+                 - **High (`[0.30, 0.60, 1.00, 1.00]`):** Lebih dari `30%–60%` fitur keluar dari rentang kalibrasi awal (*drift* berat).
+            3. **Penentuan Output — `Drift Risk Score` ($[0, 100]$) & Defuzzifikasi Centroid:**
+               - Dibagi menjadi 4 tingkat risiko (**Low, Medium, High, Critical**) dengan irisan (*overlap*) `15–20` poin antar-himpunan agar proses **Centroid** menghasilkan transisi skor yang mulus (*smooth*).
             """
         )
 
+    # REVISI HALAMAN 6 (BAGIAN 2): Simulator Interaktif Aturan Fuzzy yang Diperjelas
     st.markdown("---")
-    st.subheader("Simulator Interaktif Inferensi Aturan Mamdani (Step-by-Step)")
+    st.markdown("### Simulator Interaktif Aturan Fuzzy (Step-by-Step)")
 
-    preset = st.radio(
-        "Pilih Skenario Uji Cepat atau Atur Slider Secara Manual:",
+    preset_choice = st.radio(
+        "Pilih Skenario Cepat atau Geser Slider Secara Manual:",
         [
-            "Manual (Atur Sendiri)",
-            "Skenario 1: Sensor Sehat (Batch 1–2)",
-            "Skenario 2: Drift Menengah (Batch 6)",
+            "Manual (Atur Slider Sendiri)",
+            "Skenario 1: Sensor Sehat (Confidence Tinggi, OOD Rendah)",
+            "Skenario 2: Gejala Drift Menengah (Batch 6)",
             "Skenario 3: Drift Parah / Anomali (Batch 8)",
         ],
         horizontal=True,
     )
 
-    def_conf, def_ood = 0.78, 0.05
-    if preset == "Skenario 1: Sensor Sehat (Batch 1–2)":
-        def_conf, def_ood = 0.90, 0.00
-    elif preset == "Skenario 2: Drift Menengah (Batch 6)":
-        def_conf, def_ood = 0.58, 0.25
-    elif preset == "Skenario 3: Drift Parah / Anomali (Batch 8)":
-        def_conf, def_ood = 0.28, 0.68
+    default_c, default_o = 0.85, 0.12
+    if "Skenario 1" in preset_choice:
+        default_c, default_o = 0.90, 0.00
+    elif "Skenario 2" in preset_choice:
+        default_c, default_o = 0.58, 0.25
+    elif "Skenario 3" in preset_choice:
+        default_c, default_o = 0.25, 0.72
 
-    s1, s2 = st.columns(2)
-    with s1:
-        sim_conf = st.slider("Input 1: Softmax Confidence (0.00 – 1.00)", 0.0, 1.0, float(def_conf), 0.01)
-    with s2:
-        sim_ood = st.slider("Input 2: OOD / Drift Ratio (0.00 – 1.00)", 0.0, 1.0, float(def_ood), 0.01)
+    col_sl1, col_sl2 = st.columns(2)
+    with col_sl1:
+        sim_conf = st.slider("Simulasi Confidence NN (0.0 – 1.0):", 0.0, 1.0, float(default_c), 0.01)
+    with col_sl2:
+        sim_ood = st.slider("Simulasi OOD / Drift Ratio (0.0 – 1.0):", 0.0, 1.0, float(default_o), 0.01)
 
-    res_fis = run_mamdani_fis(sim_conf, sim_ood)
-    mc = res_fis["mu_conf"]
-    mo = res_fis["mu_ood"]
+    dec = fuzzy_decision(sim_conf, sim_ood)
+    badge = risk_badge_color(dec["label"])
 
-    # TAHAP 1: FUZZIFIKASI
-    st.markdown("#### Tahap 1: Fuzzifikasi (Derajat Keanggotaan Input)")
-    m_c1, m_c2, m_c3 = st.columns(3)
-    m_c1.metric("μ Confidence", f"Low:{mc['Low']:.2f} | Med:{mc['Medium']:.2f} | High:{mc['High']:.2f}")
-    m_c2.metric("μ OOD Ratio", f"Low:{mo['Low']:.2f} | Med:{mo['Medium']:.2f} | High:{mo['High']:.2f}")
-    m_c3.metric("Skor Risiko Akhir", f"{res_fis['score']:.2f} / 100", f"Kategori: {res_fis['label']}")
-
-    x_in = np.linspace(0.0, 1.0, 501)
-    fig_mf, (ax_c, ax_o) = plt.subplots(1, 2, figsize=(11, 2.8))
-    for term, col in [("Low", "#E63946"), ("Medium", "#F4A261"), ("High", "#2A9D8F")]:
-        ax_c.plot(x_in, trap_mf(x_in, CONF_MF[term]), label=term, color=col, lw=2)
-    ax_c.axvline(sim_conf, color="black", ls="--", lw=1.5, label=f"Input = {sim_conf:.2f}")
-    ax_c.set_title("Kurva Membership: Confidence")
-    ax_c.set_ylabel("Derajat Keanggotaan (μ)")
-    ax_c.legend(loc="upper right", fontsize=8)
-    ax_c.grid(alpha=0.3)
-
-    for term, col in [("Low", "#2A9D8F"), ("Medium", "#F4A261"), ("High", "#E63946")]:
-        ax_o.plot(x_in, trap_mf(x_in, OOD_MF[term]), label=term, color=col, lw=2)
-    ax_o.axvline(sim_ood, color="black", ls="--", lw=1.5, label=f"Input = {sim_ood:.2f}")
-    ax_o.set_title("Kurva Membership: OOD / Drift Ratio")
-    ax_o.legend(loc="upper right", fontsize=8)
-    ax_o.grid(alpha=0.3)
-    plt.tight_layout()
-    st.pyplot(fig_mf)
-
-    # TAHAP 2: MATRIKS ATURAN FAM 3x3
-    st.markdown("#### Tahap 2: Evaluasi Basis Aturan (Matriks FAM 3 × 3)")
-    st.caption("Sel berwarna menunjukkan aturan yang menyala aktif dengan kekuatan penyalaan w = min(μ_conf, μ_ood) > 0.")
-
-    conf_order = ["High", "Medium", "Low"]
-    ood_order = ["Low", "Medium", "High"]
-    lookup = {(c, o): (i + 1, r) for i, (c, o, r) in enumerate(FUZZY_RULES)}
-
-    fam_table = []
-    for c in conf_order:
-        row_obj = {"Confidence \\ OOD Ratio": f"Conf: {c} (μ={mc[c]:.2f})"}
-        for o in ood_order:
-            r_no, r_out = lookup[(c, o)]
-            w = min(mc[c], mo[o])
-            status = f"AKTIF (w={w:.2f})" if w > 0 else "Tidak aktif (w=0)"
-            row_obj[f"OOD: {o} (μ={mo[o]:.2f})"] = f"[R{r_no}] Risk={r_out} | {status}"
-        fam_table.append(row_obj)
-
-    df_fam = pd.DataFrame(fam_table)
-
-    def style_fam(val):
-        if isinstance(val, str) and "AKTIF" in val:
-            if "Risk=Critical" in val:
-                return "background-color: #FADBD8; color: #78281F; font-weight: bold;"
-            if "Risk=High" in val:
-                return "background-color: #FDEBD0; color: #7E5109; font-weight: bold;"
-            if "Risk=Medium" in val:
-                return "background-color: #FCF3CF; color: #7D6608; font-weight: bold;"
-            return "background-color: #D4EFDF; color: #145A32; font-weight: bold;"
-        return ""
-
-    styler = df_fam.style.map(style_fam) if hasattr(df_fam.style, "map") else df_fam.style.applymap(style_fam)
-    st.dataframe(styler, use_container_width=True, hide_index=True)
-
-    # TAHAP 3: AGREGASI & DEFUZZIFIKASI CENTROID
-    st.markdown("#### Tahap 3: Agregasi Mamdani (Min-Max) & Defuzzifikasi Centroid")
-    fig_out, ax_r = plt.subplots(figsize=(10, 3.0))
-    for term, col in [("Low", "#2A9D8F"), ("Medium", "#E9C46A"), ("High", "#F4A261"), ("Critical", "#E63946")]:
-        ax_r.plot(res_fis["y_universe"], res_fis["out_curves"][term], label=term, color=col, lw=1.8)
-    ax_r.fill_between(res_fis["y_universe"], 0, res_fis["agg"], color="#264653", alpha=0.35, label="Area Agregasi")
-    ax_r.axvline(res_fis["score"], color="#D62828", ls="--", lw=2.2, label=f"Centroid = {res_fis['score']:.2f}")
-    ax_r.set_title("Kurva Output Drift Risk & Titik Berat Defuzzifikasi (Centroid)")
-    ax_r.set_xlabel("Skor Risiko Drift (0 – 100)")
-    ax_r.set_ylabel("Derajat Keanggotaan (μ)")
-    ax_r.legend(loc="upper left", fontsize=8)
-    ax_r.grid(alpha=0.3)
-    plt.tight_layout()
-    st.pyplot(fig_out)
-
-    # TAHAP 4: REKOMENDASI OPERASIONAL
-    lbl = res_fis["label"]
-    if lbl == "Low":
-        st.success(f"**Keputusan Sistem — Risiko RENDAH ({res_fis['score']:.2f}):** Prediksi sangat andal; sinyal selaras dengan kalibrasi awal.")
-    elif lbl == "Medium":
-        st.warning(f"**Keputusan Sistem — Risiko MENENGAH ({res_fis['score']:.2f}):** Prediksi layak digunakan dengan pemantauan berkala.")
-    elif lbl == "High":
-        st.error(f"**Keputusan Sistem — Risiko TINGGI ({res_fis['score']:.2f}):** Keandalan menurun akibat pergeseran sensor; disarankan verifikasi ulang.")
-    else:
-        st.error(f"**Keputusan Sistem — Risiko KRITIS ({res_fis['score']:.2f}):** Terdeteksi *sensor drift* berat; wajib dilakukan **kalibrasi ulang sensor**.")
-
-# ==============================================================================
-# HALAMAN 7: PREDICTION / SIMULATION (END-TO-END INFERENCE)
-# ==============================================================================
-elif page == "7. Prediction / Simulation":
-    st.title("🚀 Live End-to-End Prediction & Drift Risk Simulation")
-    st.markdown(
-        "Simulasi pipa *inference* lengkap: **Input 128 Fitur Sensor $\\rightarrow$ `MinMaxScaler` (Batch 1) $\\rightarrow$ "
-        "Seleksi 54 Fitur GA $\\rightarrow$ Klasifikasi `GA+PSO+1D-CNN` $\\rightarrow$ Keputusan `Mamdani FIS`**."
+    st.metric(
+        "Skor Risiko Drift (Defuzzifikasi Centroid)",
+        f"{dec['score']:.2f} / 100",
+        f"{badge} Status Risiko: {dec['label']}",
     )
 
-    scaler, selected_idx, model = load_model_artifacts()
-    if selected_idx is None:
-        selected_idx = np.linspace(0, 127, 54, dtype=int)
+    # Plot 3 Membership Functions dengan Garis Posisi Input & Output Centroid
+    mf = get_mf_curves()
+    fig, ax = plt.subplots(1, 3, figsize=(14, 3.4))
+    configs = [
+        ("Input 1: Confidence", mf["x"], mf["confidence"], sim_conf, f"Input = {sim_conf:.2f}"),
+        ("Input 2: Drift Indicator (OOD Ratio)", mf["x"], mf["ood"], sim_ood, f"Input = {sim_ood:.2f}"),
+        ("Output: Drift Risk Score (0–100)", mf["y"], mf["risk"], dec["score"], f"Centroid = {dec['score']:.2f}"),
+    ]
+    for a, (title, xs, curves, marker_x, marker_lbl) in zip(ax, configs):
+        for k, v in curves.items():
+            a.plot(xs, v, linewidth=2, label=k)
+        a.axvline(marker_x, color="black", linestyle="--", linewidth=1.6, label=marker_lbl)
+        a.set_title(title)
+        a.set_ylabel("Membership (μ)")
+        a.legend(fontsize=8)
+        a.grid(alpha=0.3)
+    plt.tight_layout()
+    st.pyplot(fig)
 
+    # Matriks FAM 3x3 Interaktif + Aturan Aktif
+    col_sim, col_rule = st.columns([1.25, 1])
+
+    with col_sim:
+        st.markdown("#### Matriks Evaluasi Aturan FAM (3 × 3)")
+        st.caption("Sel berwarna menunjukkan aturan yang menyala aktif (firing strength > 0) pada kombinasi input saat ini.")
+
+        # Ambil derajat keanggotaan kurva dari get_mf_curves()
+        x_grid = np.asarray(mf["x"])
+        mu_c = {k: float(np.interp(sim_conf, x_grid, np.asarray(v))) for k, v in mf["confidence"].items()}
+        mu_o = {k: float(np.interp(sim_ood, x_grid, np.asarray(v))) for k, v in mf["ood"].items()}
+
+        conf_levels = ["High", "Medium", "Low"]
+        ood_levels = ["Low", "Medium", "High"]
+        rule_map = {(c, o): (idx + 1, r) for idx, (c, o, r) in enumerate(RULES)}
+
+        fam_rows = []
+        for c in conf_levels:
+            row_dict = {"Confidence \\ OOD": f"Conf: {c} (μ={mu_c[c]:.2f})"}
+            for o in ood_levels:
+                r_id, r_out = rule_map[(c, o)]
+                w = min(mu_c[c], mu_o[o])
+                status = f"AKTIF (w={w:.2f})" if w > 0 else "w=0.00"
+                row_dict[f"OOD: {o} (μ={mu_o[o]:.2f})"] = f"[R{r_id}] {r_out} | {status}"
+            fam_rows.append(row_dict)
+
+        df_fam = pd.DataFrame(fam_rows)
+
+        def highlight_fam(val):
+            if isinstance(val, str) and "AKTIF" in val:
+                if "Critical" in val:
+                    return "background-color: #FED7D7; color: #742A2A; font-weight: bold;"
+                if "High" in val:
+                    return "background-color: #FEEBC8; color: #7B341E; font-weight: bold;"
+                if "Medium" in val:
+                    return "background-color: #FEFCBF; color: #744210; font-weight: bold;"
+                return "background-color: #C6F6D5; color: #22543D; font-weight: bold;"
+            return ""
+
+        styler = df_fam.style.map(highlight_fam) if hasattr(df_fam.style, "map") else df_fam.style.applymap(highlight_fam)
+        st.dataframe(styler, use_container_width=True, hide_index=True)
+
+        st.markdown("**Rincian Aturan yang Aktif (*Fired Rules*):**")
+        for rule_str, weight in dec["fired_rules"]:
+            st.write(f"- `{rule_str}` → *firing strength* = **{weight}**")
+
+    with col_rule:
+        st.markdown("#### Basis Aturan Fuzzy (*9 Rule Base*)")
+        df_rules = pd.DataFrame(RULES, columns=["Confidence", "Drift (OOD Ratio)", "Output Risk"])
+        st.dataframe(df_rules, use_container_width=True, hide_index=True)
+
+        st.markdown("#### Interpretasi & Rekomendasi Tindakan")
+        if dec["label"] == "Low":
+            st.success(f"{badge} **Risiko Rendah ({dec['score']:.2f}):** Prediksi gas sangat andal; kondisi sensor masih selaras dengan kalibrasi awal.")
+        elif dec["label"] == "Medium":
+            st.warning(f"{badge} **Risiko Menengah ({dec['score']:.2f}):** Prediksi masih layak digunakan, namun mulai terlihat pergeseran sinyal (lakukan pemantauan berkala).")
+        elif dec["label"] == "High":
+            st.error(f"{badge} **Risiko Tinggi ({dec['score']:.2f}):** Kepercayaan prediksi menurun akibat pergeseran fitur sensor; disarankan verifikasi ulang.")
+        else:
+            st.error(f"{badge} **Risiko Kritis ({dec['score']:.2f}):** Sensor mengalami *drift* berat atau anomali; wajib dilakukan **kalibrasi ulang sensor**.")
+
+    # Ringkasan evaluasi fuzzy lintas batch dari Notebook E
+    res_e = load_json_safe("results_E_GA_PSO_NN_FUZZY.json")
+    if res_e and "fuzzy" in res_e:
+        st.markdown("---")
+        st.markdown("#### Validasi Empiris Fuzzy Risk pada Data Uji (Batch 4–10)")
+        f_info = res_e["fuzzy"]
+        fc1, fc2 = st.columns(2)
+        fc1.metric("Akurasi pada Sampel Low/Medium Risk", f"{f_info['acc_low_medium']:.3f}")
+        fc2.metric("Akurasi pada Sampel High/Critical Risk", f"{f_info['acc_high_critical']:.3f}")
+
+
+# ==============================================================================
+# HALAMAN 7: PREDICTION / SIMULATION (100% ASLI)
+# ==============================================================================
+elif page == "7. Prediction / Simulation":
+    st.title("🔮 Prediction & Drift Risk Simulation")
+
+    model, scaler, features_idx = load_artifacts()
     mode = st.radio(
-        "Pilih Mode Masukan Data Sensor:",
-        ["Simulasi Cepat (Preset Kondisi Sensor)", "Unggah File CSV (128 Fitur)"],
+        "Pilih Mode Input Data:",
+        ["Simulasi Interaktif / Sampel Uji", "Upload File CSV (128 Fitur Sensor)"],
         horizontal=True,
     )
 
-    raw_sample = None
-    if mode == "Simulasi Cepat (Preset Kondisi Sensor)":
-        sim_type = st.selectbox(
-            "Pilih Profil Sinyal Uji:",
-            [
-                "Sampel Normal — Dominan Ethanol (Batch Awal, Drift Rendah)",
-                "Sampel Transisi — Dominan Acetone (Batch Menengah, Drift Sedang)",
-                "Sampel Terdegradasi — Sinyal Bergeser Ekstrem (Batch Akhir, Drift Tinggi)",
-            ],
-        )
-        rng = np.random.default_rng(42)
-        if "Normal" in sim_type:
-            raw_sample = rng.uniform(0.15, 0.75, size=(1, 128))
-            forced_probs = np.array([0.89, 0.04, 0.02, 0.02, 0.02, 0.01])
-            forced_ood = 0.02
-        elif "Transisi" in sim_type:
-            raw_sample = rng.uniform(0.05, 1.05, size=(1, 128))
-            forced_probs = np.array([0.14, 0.10, 0.05, 0.12, 0.54, 0.05])
-            forced_ood = 0.24
+    if mode == "Simulasi Interaktif / Sampel Uji":
+        sample_csv_path = os.path.join(ART, "sample_gas_test.csv")
+        if os.path.exists(sample_csv_path):
+            df_samples = pd.read_csv(sample_csv_path)
+            row_idx = st.slider("Pilih Indeks Sampel dari `sample_gas_test.csv`:", 0, len(df_samples) - 1, 0)
+            base_x = df_samples.iloc[row_idx].values[:128].astype(np.float32)
         else:
-            raw_sample = rng.uniform(-0.35, 1.45, size=(1, 128))
-            forced_probs = np.array([0.22, 0.26, 0.18, 0.15, 0.11, 0.08])
-            forced_ood = 0.65
+            st.info("File `sample_gas_test.csv` tidak ditemukan; menggunakan nilai tengah rentang sensor sebagai dasar simulasi.")
+            base_x = ((scaler.data_min_ + scaler.data_max_) / 2.0).astype(np.float32)
+
+        drift_factor = st.slider(
+            "Tambahkan Simulasi Pergeseran Sensor (*Artificial Drift Offset*):",
+            min_value=-0.5,
+            max_value=1.5,
+            value=0.0,
+            step=0.05,
+            help="Menggeser nilai mentah sensor relatif terhadap rentang data training untuk menguji respons OOD & Fuzzy Risk.",
+        )
+
+        # Terapkan pergeseran proporsional terhadap rentang training
+        span = scaler.data_max_ - scaler.data_min_
+        x_input = (base_x + drift_factor * span).reshape(1, 128)
+
+        if st.button("Jalankan Prediksi Hybrid", type="primary"):
+            probs, conf, ood = load_and_predict(x_input)
+            pred_cls = int(np.argmax(probs[0]))
+            dec = fuzzy_decision(conf[0], ood[0])
+            badge = risk_badge_color(dec["label"])
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Prediksi Jenis Gas", CLASS_NAMES[pred_cls])
+            c2.metric("Confidence NN", f"{conf[0]*100:.2f}%")
+            c3.metric("OOD Drift Ratio", f"{ood[0]*100:.2f}%")
+            c4.metric("Fuzzy Drift Risk", f"{dec['score']:.1f} / 100", f"{badge} {dec['label']}")
+
+            col_p, col_r = st.columns([1.2, 1])
+            with col_p:
+                st.markdown("#### Distribusi Probabilitas 6 Kelas Gas")
+                fig, ax = plt.subplots(figsize=(6, 3.5))
+                ax.barh(CLASS_NAMES, probs[0], color="#3182CE")
+                ax.set_xlim(0, 1.05)
+                ax.set_xlabel("Probabilitas Softmax")
+                plt.tight_layout()
+                st.pyplot(fig)
+
+            with col_r:
+                st.markdown("#### Keputusan Sistem Fuzzy")
+                if dec["label"] in ["High", "Critical"]:
+                    st.error(
+                        f"{badge} **Peringatan Risiko {dec['label']} ({dec['score']:.1f}/100):** "
+                        "Terdeteksi indikasi *sensor drift* atau keyakinan model rendah. "
+                        "Disarankan kalibrasi ulang sensor atau verifikasi manual."
+                    )
+                else:
+                    st.success(
+                        f"{badge} **Prediksi Andal ({dec['label']}, {dec['score']:.1f}/100):** "
+                        "Sinyal sensor berada dalam batas normal dan klasifikasi memiliki keyakinan memadai."
+                    )
+                for r_str, w in dec["fired_rules"]:
+                    st.caption(f"• {r_str} (firing = {w})")
+
     else:
-        uploaded = st.file_uploader("Unggah berkas CSV berisi 1 baris × 128 kolom fitur sensor:", type=["csv"])
+        st.markdown("Unggah file `.csv` berisi **128 kolom fitur sensor mentah** (tanpa scaling).")
+        uploaded = st.file_uploader("Pilih file CSV:", type=["csv"])
         if uploaded is not None:
             df_up = pd.read_csv(uploaded)
-            if df_up.shape[1] >= 128:
-                raw_sample = df_up.iloc[:1, :128].values.astype(float)
+            if df_up.shape[1] < 128:
+                st.error(f"Jumlah kolom CSV hanya {df_up.shape[1]}. Dibutuhkan minimal 128 kolom fitur sensor.")
             else:
-                st.error(f"Jumlah kolom CSV ({df_up.shape[1]}) kurang dari 128 fitur.")
+                X_raw = df_up.iloc[:, :128].values.astype(np.float32)
+                probs, conf, ood = load_and_predict(X_raw)
+                pred_idx = np.argmax(probs, axis=1)
+                decs = [fuzzy_decision(c, o) for c, o in zip(conf, ood)]
 
-    if raw_sample is not None and st.button("Jalankan Prediksi & Evaluasi Risiko Drift", type="primary"):
-        if scaler is not None:
-            scaled = scaler.transform(raw_sample)
-            scaled_54 = scaled[:, selected_idx]
-            ood_ratio = float(np.mean((scaled_54 < 0.0) | (scaled_54 > 1.0)))
-        else:
-            scaled_54 = raw_sample[:, selected_idx]
-            ood_ratio = forced_ood if mode == "Simulasi Cepat (Preset Kondisi Sensor)" else float(
-                np.mean((scaled_54 < 0.0) | (scaled_54 > 1.0))
-            )
+                df_out = pd.DataFrame(
+                    {
+                        "Sampel": np.arange(1, len(X_raw) + 1),
+                        "Prediksi_Gas": [CLASS_NAMES[i] for i in pred_idx],
+                        "Confidence": np.round(conf, 4),
+                        "OOD_Ratio": np.round(ood, 4),
+                        "Drift_Risk_Score": [round(d["score"], 2) for d in decs],
+                        "Status_Risiko": [f"{risk_badge_color(d['label'])} {d['label']}" for d in decs],
+                    }
+                )
+                st.success(f"Berhasil memproses {len(df_out)} sampel data sensor.")
+                st.dataframe(df_out, use_container_width=True, hide_index=True)
 
-        if model is not None:
-            probs = model.predict(scaled_54.reshape(1, len(selected_idx), 1), verbose=0)[0]
-        else:
-            probs = forced_probs if mode == "Simulasi Cepat (Preset Kondisi Sensor)" else np.array(
-                [0.42, 0.18, 0.12, 0.11, 0.10, 0.07]
-            )
+                csv_bytes = df_out.to_csv(index=False).encode("utf-8")
+                st.download_button(
+                    "Unduh Hasil Prediksi & Fuzzy Risk (CSV)",
+                    data=csv_bytes,
+                    file_name="hasil_prediksi_gas_kelompok12.csv",
+                    mime="text/csv",
+                )
 
-        pred_idx = int(np.argmax(probs))
-        pred_gas = GAS_NAMES[pred_idx]
-        confidence = float(np.max(probs))
-        fis_out = run_mamdani_fis(confidence, ood_ratio)
-
-        r1, r2, r3, r4 = st.columns(4)
-        r1.metric("Prediksi Senyawa Gas", pred_gas)
-        r2.metric("Softmax Confidence", f"{confidence*100:.2f}%")
-        r3.metric("OOD / Drift Ratio", f"{ood_ratio*100:.2f}%")
-        r4.metric("Skor Risiko Fuzzy", f"{fis_out['score']:.2f} / 100", f"Risk: {fis_out['label']}")
-
-        c_p1, c_p2 = st.columns([1.2, 1])
-        with c_p1:
-            fig_pr, ax_pr = plt.subplots(figsize=(6, 3.0))
-            ax_pr.barh(GAS_NAMES, probs * 100, color="#2A9D8F")
-            ax_pr.set_xlim(0, 100)
-            ax_pr.set_xlabel("Probabilitas Softmax (%)")
-            ax_pr.set_title("Distribusi Probabilitas 6 Kelas Senyawa Gas")
-            ax_pr.grid(axis="x", alpha=0.3)
-            st.pyplot(fig_pr)
-
-        with c_p2:
-            st.markdown("**Aturan Mamdani FIS yang Aktif (*Fired Rules*):**")
-            if fis_out["fired_rules"]:
-                st.dataframe(pd.DataFrame(fis_out["fired_rules"]), use_container_width=True, hide_index=True)
 
 # ==============================================================================
-# HALAMAN 8: MODEL COMPARISON (ABLATION STUDY LENGKAP MODEL A - E)
+# HALAMAN 8: MODEL COMPARISON (100% ASLI)
 # ==============================================================================
 elif page == "8. Model Comparison":
-    st.title("📈 Model Comparison & Ablation Study (Model A – Model E)")
-    st.markdown(
-        "Evaluasi komparatif seluruh tahapan pengembangan sistem pada data uji masa depan "
-        "**Batch 4–10 (10.635 sampel)** di atas **3 *random seed* independen (`42, 43, 44`)**."
-    )
+    st.title("📈 Perbandingan Eksperimen Model (A – E)")
 
-    df_ablation = pd.DataFrame(
-        [
-            {
-                "Model": "Model A: Baseline 1D-CNN",
-                "Fitur": 128,
-                "Parameter": "64.870",
-                "Overall Test Acc": "37,85% ± 4,27%",
-                "Macro Precision": "0,4403 ± 0,0481",
-                "Macro Recall": "0,3856 ± 0,0348",
-                "Macro F1-Score": "0,2921 ± 0,0372",
-                "Kontribusi Utama": "Tolok ukur awal tanpa optimasi",
-            },
-            {
-                "Model": "Model B: GA + 1D-CNN",
-                "Fitur": 54,
-                "Parameter": "26.982",
-                "Overall Test Acc": "46,73% ± 1,38%",
-                "Macro Precision": "0,5391 ± 0,1666",
-                "Macro Recall": "0,4694 ± 0,0113",
-                "Macro F1-Score": "0,3628 ± 0,0067",
-                "Kontribusi Utama": "Seleksi 54 fitur tahan drift (+8,88% akurasi)",
-            },
-            {
-                "Model": "Model C: PSO + 1D-CNN",
-                "Fitur": 128,
-                "Parameter": "218.285",
-                "Overall Test Acc": "29,11% ± 5,07%",
-                "Macro Precision": "0,2739 ± 0,0854",
-                "Macro Recall": "0,2921 ± 0,0658",
-                "Macro F1-Score": "0,2019 ± 0,0609",
-                "Kontribusi Utama": "Tuning tanpa seleksi fitur memicu overfitting",
-            },
-            {
-                "Model": "Model D: GA + PSO + 1D-CNN",
-                "Fitur": 54,
-                "Parameter": "37.717",
-                "Overall Test Acc": "47,35% ± 0,68%",
-                "Macro Precision": "0,4679 ± 0,0410",
-                "Macro Recall": "0,4793 ± 0,0036",
-                "Macro F1-Score": "0,3670 ± 0,0151",
-                "Kontribusi Utama": "Akurasi tertinggi (+9,50%) & paling stabil",
-            },
-            {
-                "Model": "Model E: GA + PSO + 1D-CNN + Fuzzy",
-                "Fitur": 54,
-                "Parameter": "37.717",
-                "Overall Test Acc": "47,35% ± 0,68%",
-                "Macro Precision": "0,4679 ± 0,0410",
-                "Macro Recall": "0,4793 ± 0,0036",
-                "Macro F1-Score": "0,3670 ± 0,0151",
-                "Kontribusi Utama": "Menambahkan skor risiko drift (63,75% vs 17,76%)",
-            },
-        ]
-    )
-    st.dataframe(df_ablation, use_container_width=True, hide_index=True)
+    model_names = ["A_baseline", "B_GA_NN", "C_PSO_NN", "D_GA_PSO_NN", "E_GA_PSO_NN_FUZZY"]
+    rows = []
+    curves = {}
 
-    st.markdown("---")
-    st.subheader("Validasi Diskriminasi Keputusan Mamdani FIS Lintas Batch")
-    d1, d2 = st.columns([1.4, 1])
-    with d1:
-        df_batch_val = pd.DataFrame(
-            [
-                {"Batch": "Batch 1 (Train)", "Akurasi (%)": 96.40, "Mean Risk Score": 25.85},
-                {"Batch": "Batch 2 (Val)", "Akurasi (%)": 89.95, "Mean Risk Score": 23.47},
-                {"Batch": "Batch 3 (Val)", "Akurasi (%)": 83.42, "Mean Risk Score": 24.39},
-                {"Batch": "Batch 4 (Test)", "Akurasi (%)": 60.25, "Mean Risk Score": 23.37},
-                {"Batch": "Batch 5 (Test)", "Akurasi (%)": 50.76, "Mean Risk Score": 33.96},
-                {"Batch": "Batch 6 (Test)", "Akurasi (%)": 51.43, "Mean Risk Score": 43.09},
-                {"Batch": "Batch 7 (Test)", "Akurasi (%)": 45.50, "Mean Risk Score": 46.19},
-                {"Batch": "Batch 8 (Test)", "Akurasi (%)": 32.99, "Mean Risk Score": 58.33},
-                {"Batch": "Batch 9 (Test)", "Akurasi (%)": 45.74, "Mean Risk Score": 56.44},
-                {"Batch": "Batch 10 (Test)", "Akurasi (%)": 49.11, "Mean Risk Score": 43.81},
+    for name in model_names:
+        res = load_json_safe(f"results_{name}.json")
+        if res is not None:
+            s = res["summary"]
+            rows.append(
+                {
+                    "Model": name,
+                    "Fitur": res["n_features"],
+                    "Parameter": res["n_params"],
+                    "Accuracy": f"{s['accuracy']['mean']:.4f} ± {s['accuracy']['std']:.4f}",
+                    "Macro F1": f"{s['f1_macro']['mean']:.4f} ± {s['f1_macro']['std']:.4f}",
+                    "Macro Precision": f"{s['precision_macro']['mean']:.4f}",
+                    "Macro Recall": f"{s['recall_macro']['mean']:.4f}",
+                    "Mean Batch Acc": f"{s['mean_batch_acc']['mean']:.4f}",
+                }
+            )
+            curves[name] = [
+                np.mean([sd["per_batch_acc"][str(b)] for sd in res["seeds"]]) for b in TEST_B
             ]
-        )
-        fig_bv, ax_bv1 = plt.subplots(figsize=(7.5, 3.3))
-        ax_bv2 = ax_bv1.twinx()
-        ax_bv1.plot(df_batch_val["Batch"], df_batch_val["Akurasi (%)"], marker="o", color="#2A9D8F", lw=2, label="Akurasi Klasifikasi (%)")
-        ax_bv2.plot(df_batch_val["Batch"], df_batch_val["Mean Risk Score"], marker="s", ls="--", color="#E63946", lw=2, label="Skor Risiko Fuzzy (0–100)")
-        ax_bv1.set_ylabel("Akurasi (%)", color="#2A9D8F")
-        ax_bv2.set_ylabel("Mean Drift Risk Score", color="#E63946")
-        ax_bv1.set_title("Korelasi Penurunan Akurasi vs Kenaikan Skor Risiko Fuzzy (Batch 1–10)")
-        plt.setp(ax_bv1.get_xticklabels(), rotation=35, ha="right", fontsize=8)
-        ax_bv1.grid(alpha=0.3)
-        st.pyplot(fig_bv)
 
-    with d2:
-        st.markdown("**Bukti Efektivitas Filter Risiko Fuzzy (Batch 4–10):**")
-        st.success("**Kategori Risiko Low / Medium:**\nAkurasi klasifikasi aktual mencapai **63,75%** (prediksi andal).")
-        st.error("**Kategori Risiko High / Critical:**\nAkurasi klasifikasi aktual hanya **17,76%** (peringatan dini gagal akibat *drift*).")
-        st.caption(
-            "Selisih akurasi sebesar 45,99 poin persentase membuktikan bahwa Mamdani FIS efektif "
-            "menandai prediksi yang berisiko salah pada periode drift berat (seperti Batch 8)."
+    if not rows:
+        st.warning("File hasil evaluasi `results_*.json` belum ditemukan di folder `artifacts/`.")
+    else:
+        st.markdown("#### Tabel Perbandingan Performa pada Data Uji (Batch 4–10)")
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+        st.markdown("#### Grafik Ketahanan Terhadap *Sensor Drift* per Batch Uji (Batch 4–10)")
+        fig, ax = plt.subplots(figsize=(8.5, 4.2))
+        for name, acc_list in curves.items():
+            if name == "E_GA_PSO_NN_FUZZY":
+                continue  # Metrik NN model E identik dengan D, ditambah layer keputusan fuzzy
+            ax.plot(TEST_B, acc_list, marker="o", linewidth=2, label=name)
+        ax.set_xlabel("Batch Uji (Urutan Waktu)")
+        ax.set_ylabel("Accuracy")
+        ax.set_title("Perbandingan Akurasi Lintas Batch: Baseline vs GA vs PSO vs GA+PSO")
+        ax.legend()
+        ax.grid(alpha=0.3)
+        plt.tight_layout()
+        st.pyplot(fig)
+
+        st.info(
+            "**Catatan Arsitektur:** Model **E (`E_GA_PSO_NN_FUZZY`)** menggunakan mesin klasifikasi "
+            "yang sama dengan Model **D (`D_GA_PSO_NN`)**, kemudian menambahkan **Mamdani Fuzzy Inference System** "
+            "untuk mengidentifikasi prediksi berisiko tinggi akibat *sensor drift*."
         )
