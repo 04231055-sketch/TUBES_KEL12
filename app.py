@@ -944,9 +944,37 @@ elif page == "6. Fuzzy Inference":
         st.markdown("---")
         st.markdown("#### Validasi Empiris Fuzzy Risk pada Data Uji (Batch 4–10)")
         f_info = res_e["fuzzy"]
-        fc1, fc2 = st.columns(2)
-        fc1.metric("Akurasi pada Sampel Low/Medium Risk", f"{f_info['acc_low_medium']:.3f}")
-        fc2.metric("Akurasi pada Sampel High/Critical Risk", f"{f_info['acc_high_critical']:.3f}")
+        acc_lm = f_info["acc_low_medium"]
+        acc_hc = f_info["acc_high_critical"]
+
+        col_f1, col_f2 = st.columns([1, 1.3])
+        with col_f1:
+            st.metric("Akurasi pada Sampel Low/Medium Risk", f"{acc_lm:.3f}", f"{acc_lm*100:.2f}% (Prediksi Andal)")
+            st.metric("Akurasi pada Sampel High/Critical Risk", f"{acc_hc:.3f}", f"{acc_hc*100:.2f}% (Peringatan Drift)", delta_color="inverse")
+            st.caption(
+                f"Selisih akurasi sebesar **{(acc_lm - acc_hc)*100:.2f}%** membuktikan sistem Fuzzy "
+                "berhasil memisahkan prediksi yang masih andal dari prediksi yang rusak akibat sensor drift."
+            )
+
+        with col_f2:
+            fig_fe, ax_fe = plt.subplots(figsize=(6, 3.0))
+            cats = ["Low / Medium Risk\n(Prediksi Andal)", "High / Critical Risk\n(Terkena Drift)"]
+            vals = [acc_lm * 100, acc_hc * 100]
+            bars = ax_fe.bar(cats, vals, color=["#38A169", "#E53E3E"], width=0.5)
+            ax_fe.set_ylim(0, 80)
+            ax_fe.set_ylabel("Akurasi Klasifikasi Aktual (%)")
+            ax_fe.set_title("Efektivitas Filter Risiko Mamdani FIS (Batch 4–10)")
+            ax_fe.grid(axis="y", alpha=0.3)
+            for b in bars:
+                ax_fe.text(
+                    b.get_x() + b.get_width() / 2,
+                    b.get_height() + 1.8,
+                    f"{b.get_height():.2f}%",
+                    ha="center",
+                    fontweight="bold",
+                )
+            plt.tight_layout()
+            st.pyplot(fig_fe)
 
 
 # ==============================================================================
