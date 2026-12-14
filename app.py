@@ -893,7 +893,8 @@ elif page == "6. Fuzzy Inference":
             return "background-color: #D4EFDF; color: #145A32; font-weight: bold;"
         return ""
 
-    st.dataframe(df_fam.style.applymap(style_fam), use_container_width=True, hide_index=True)
+    styler = df_fam.style.map(style_fam) if hasattr(df_fam.style, "map") else df_fam.style.applymap(style_fam)
+    st.dataframe(styler, use_container_width=True, hide_index=True)
 
     # TAHAP 3: AGREGASI & DEFUZZIFIKASI CENTROID
     st.markdown("#### Tahap 3: Agregasi Mamdani (Min-Max) & Defuzzifikasi Centroid")
